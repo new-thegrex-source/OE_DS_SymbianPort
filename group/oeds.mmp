@@ -1,0 +1,59 @@
+TARGET oeds.exe
+TARGETTYPE exe
+UID 0x100039CE 0xE0D5E003
+CAPABILITY UserEnvironment
+
+EPOCSTACKSIZE 0x20000
+EPOCHEAPSIZE 0x200000 0x1800000
+
+LANG SC
+SYSTEMINCLUDE ..\inc
+SYSTEMINCLUDE ..\src
+SYSTEMINCLUDE \epoc32\include
+SYSTEMINCLUDE \epoc32\include\libc
+
+USERINCLUDE ..\inc
+USERINCLUDE ..\src
+USERINCLUDE ..\src\game
+
+// All sources live in this tree: group is next to src.
+SOURCEPATH ..\src
+SOURCE oe_app.cpp platform_s60.cpp audio_s60.cpp oe_zip.c oe_lang.c
+SOURCE nds.c ds_gpu.c
+SOURCE bar.c moddata.c s60_format.c
+
+SOURCEPATH ..\src\game
+SOURCE app.c settings.c save_slots.c ds_gallery.c ds_scene.c ds_data.c ds_spells.c brew_shim.c canvas.c canvas_input.c canvas_move.c
+SOURCE combat.c combat_attack.c
+SOURCE core_gfx.c core_particle.c core_sound.c core_stream.c core_text.c
+SOURCE entity.c entity_ai.c
+SOURCE game_entities.c game_monsters.c game_movers.c game_save.c game_sprites.c game_world.c
+SOURCE hud.c hud_draw.c
+SOURCE menu_build.c menu_items.c menu_select.c menu_system.c
+SOURCE player.c player_draw.c player_items.c player_save.c
+SOURCE render.c render_load.c render_span.c render_sprite.c
+SOURCE script.c script_exec.c
+SOURCE ui_dialog.c ui_screens.c ui_text.c
+
+// Not built: main.c, platform_sdl.c, pmd.c (needs ffmpeg).
+
+LIBRARY euser.lib estor.lib efsrv.lib hal.lib
+LIBRARY apparc.lib cone.lib eikcore.lib avkon.lib eikcoctl.lib bafl.lib
+LIBRARY gdi.lib bitgdi.lib fbscli.lib ws32.lib
+LIBRARY libgles_cm.lib
+LIBRARY mediaclientaudiostream.lib hwrmvibraclient.lib
+LIBRARY estlib.lib ezlib.lib
+
+MACRO OE_GAME=1
+
+// GCCE 3.4.3 defaults to C89. The engine uses declarations in for loops.
+OPTION GCCE -std=gnu99 -fwrapv -funsigned-char
+
+SOURCEPATH ..\data
+START RESOURCE oeds_reg.rss
+TARGET oeds_reg.rsc
+END
+
+START RESOURCE oeds.rss
+TARGET oeds.rsc
+END

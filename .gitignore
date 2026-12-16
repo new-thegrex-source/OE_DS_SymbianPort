@@ -1,0 +1,123 @@
+# ---- Game data: never commit anything from the original game ----
+# gamedata/ is where users put their own files; only its README is tracked.
+gamedata/*
+!gamedata/README.txt
+# The original BREW files and anything extracted from them, wherever they end up
+*.nds
+*.bar
+*.mod
+*.mif
+*.zip
+*.pmd
+*.bsp
+*.bmp
+*.qcp
+*.mid
+*.wav
+*.ppm
+*.sig
+*.cmf
+# an unpacked BREW package folder (e.g. orcsandelves/ with its .mod/.bar/.sig/config)
+orcsandelves/
+# other releases of the game (J2ME)
+*.jar
+*.jad
+# media converted from the game, and screenshots (they show the game's art); force-add a file if ever needed
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.tga
+*.ogg
+*.mp3
+*.flac
+*.sf2
+*.sf3
+# Saves and settings written by the game (normally in gamedata/)
+Config
+Config[1-3]
+SaveData
+SaveData[1-3]
+Display.cfg
+Gallery.dat
+# Debug files the game writes next to its saves (counters dump, memory-canary dumps)
+counters.txt
+pdump
+gdump
+
+# ---- Local reverse-engineering workspace (decompiler output, SDK headers, extracted assets) ----
+re/ghidra_proj
+re/ghidra_in
+re/out
+re/refs
+re/assets
+# Scratch decompiler dumps saved next to notes (e.g. re/notes/rN_*/.rN.c); the engine has no .c under re/
+re/**/*.c
+# Ghidra projects and exports wherever they end up
+*.gpr
+*.rep/
+*.gzf
+
+# ---- Claude Code worktrees and session data ----
+.claude/
+
+# ---- Build output and tooling ----
+/build*/
+.venv
+__pycache__/
+*.pyc
+compile_commands.json
+.cache/
+# crash dumps and profiler output
+/core
+core.[0-9]*
+vgcore.*
+perf.data*
+gmon.out
+# local secrets, logs, repository backups
+.env
+*.log
+*.bundle
+
+# ---- Editors ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Local S60 build, installer content and signing material
+/Internal/
+/Release/
+/group/ABLD.BAT
+*.sis
+*.sisx
+*.cer
+*.key
+*.mbm
+*.rsc
+*.exe
+*.obj
+.rnd
+
+# Private inputs, generated tables, captures and campaign files
+*.pk3
+*.der
+*.p12
+*.pfx
+*.pem
+*.crt
+*.csr
+*.bin
+*.nds
+*.inc
+*.srl
+*.sav
+*.dat
+*.old
+*.tmp
+*.cfg
+*.pdb
+SaveData*
+Config[0-9]*
+**/*.zip
