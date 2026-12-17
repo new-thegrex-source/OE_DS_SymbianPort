@@ -32,7 +32,7 @@ typedef float vec3_t[3];
 #define VectorCopy(a,b) memcpy((b),(a),sizeof(vec3_t))
 #define VectorMA(a,b,c,d) do {for(int k_=0;k_<3;k_++) (d)[k_]=(a)[k_]+(b)*(c)[k_];} while(0)
 static float dsSin[1024];
-static int loaded=-1,fast;
+static int loaded=-1,fast,failedMap=-1;
 static byte *DS_LoadFile(const char *path,int *size)
 {
     size_t n;
@@ -76,14 +76,32 @@ typedef struct {
 typedef struct {
 	int			flag;				// 1: lit from the map's light grid
 	int			key, pal, tex;		// key: id * 16 + frame
-	int			prog, progLen;		// its program in ds.progs
+	int			next, prog, progLen;		// its program in ds.progs
 } dsShader_t;
 
 /* Groups of adjacent triangles stay together when the GX list is expanded.
  * Store integer bounds so the ARM can reject whole groups without doing
  * a floating point transform or uploading their vertices to the MBX. */
-enum { BLOCK_VERTICES=72 };
+enum { BLOCK_VERTICES=72, DS_NODE_COUNT=sizeof(((Render *)0)->nodes)/sizeof(Node) };
+typedef struct {
+    const byte *list, *patches;
+    int node, size, numPatches;
+} dsLeaf_t;
 typedef struct { int x,y,rx,ry; } Bounds;
+
+/* Several sprites may use the same GX model. As long as its transform
+ * and lighting match, retain the vertices in their existing array, with
+ * no duplicate vertex buffer and no per-frame software matrix math. */
+typedef struct {
+    int first, count, kind, alpha;
+    byte color[3];
+    float matrix[16];
+} dsModelRange_t;
+enum { MODEL_RANGES=4 };
+typedef struct {
+    int used;
+    dsModelRange_t range[MODEL_RANGES];
+} dsModelCache_t;
 typedef struct {
     int         sh;					// shader index, -1 untextured
 	int			variant, blend, cull;
@@ -91,7 +109,10 @@ typedef struct {
 	DsVertex	*verts;				// triangles
 	int			numVerts, maxVerts;
 	unsigned	shader;
+    float       invW, invH;
+    dsModelCache_t *models;
 	Bounds      *blocks;
+    int         capacity;
 } dsMat_t;
 
 typedef struct {
@@ -113,8 +134,8 @@ typedef struct {
 
 static struct {
 	// shaders.bin, the texture data and the models
-	byte		*texels, *pals, *progs, *models;
-	int			texelsSize, palsSize, progsSize, modelsSize;
+	byte		*pals, *progs, *models;
+	int			palsSize, progsSize, modelsSize;
 	dsTex_t		*tex;
 	int			numTex;
 	int			*palEnd;
@@ -123,8 +144,13 @@ static struct {
 	int			numModels;
 	dsShader_t	*shaders;
 	int			numShaders;
+    int         firstShader[512];
 
-	// the map
+	// The cartridge stores a GX list per BSP leaf, in BSP node order.
+    byte        *gx;
+    dsLeaf_t    leaves[DS_NODE_COUNT];
+    byte        visible[DS_NODE_COUNT];
+    int         meshReady, outOfMemory, verticesWritten;
 	dsMat_t		mats[DS_MAX_MATS];
 	int			numMats, numTris, numLeaves;
 	dsMat_t		dyn[DS_MAX_DYN];
@@ -140,7 +166,6 @@ static unsigned DS_U32( const byte *p ) {
 	return p[0] | ( p[1] << 8 ) | ( p[2] << 16 ) | ( (unsigned)p[3] << 24 );
 }
 static void DS_FreeTextures( void ) {
-	free( ds.texels );
 	free( ds.pals );
 	free( ds.progs );
 	free( ds.models );
@@ -148,7 +173,7 @@ static void DS_FreeTextures( void ) {
 	free( ds.palEnd );
 	free( ds.modelOfs );
 	free( ds.shaders );
-	ds.texels = ds.pals = ds.progs = ds.models = NULL;
+	ds.pals = ds.progs = ds.models = NULL;
 	ds.tex = NULL;
 	ds.palEnd = ds.modelOfs = NULL;
 	ds.shaders = NULL;
@@ -165,10 +190,9 @@ static qboolean DS_LoadTextures( void ) {
 		return qtrue;
 	}
 	b = DS_LoadFile( "shaders.bin", &size );
-	ds.texels = DS_LoadFile( "textures/texels.bin", &ds.texelsSize );
 	ds.pals = DS_LoadFile( "textures/palettes.bin", &ds.palsSize );
 	ds.models = DS_LoadFile( "textures/models.bin", &ds.modelsSize );
-	if ( !b || !ds.texels || !ds.pals || size < 16 ) {
+	if ( !b || !ds.pals || !ds.models || size < 16 ) {
 		fprintf(stderr, S_COLOR_RED "Orcs & Elves DS: shaders.bin or the textures are missing\n" );
 		free( b );
 		DS_FreeTextures();
@@ -178,7 +202,7 @@ static qboolean DS_LoadTextures( void ) {
 	ds.numTex = DS_U32( b + 4 );
 	ds.numModels = DS_U32( b + 8 );
 	ds.numShaders = DS_U32( b + 12 );
-	if ( ds.numPal > 0x10000 || ds.numTex > 0x10000 || ds.numModels > 0x10000 || ds.numShaders > 0x10000 ) {
+	if ( (unsigned)ds.numPal > 0x10000 || (unsigned)ds.numTex > 0x10000 || (unsigned)ds.numModels > 0x10000 || (unsigned)ds.numShaders > 0x10000 ) {
 		goto bad;
 	}
 	ds.tex = calloc( ds.numTex + 1, sizeof( *ds.tex ) );
@@ -208,6 +232,7 @@ static qboolean DS_LoadTextures( void ) {
 			goto bad;
 		}
 		ds.palEnd[i] = DS_U32( b + p );
+        if ( (unsigned)ds.palEnd[i] > (unsigned)ds.palsSize ) goto bad;
 	}
 	// the models' end offsets (as the palettes'): model i is modelOfs[i] .. modelOfs[i + 1]
 	ds.modelOfs[0] = 0;
@@ -216,6 +241,7 @@ static qboolean DS_LoadTextures( void ) {
 			goto bad;
 		}
 		ds.modelOfs[i + 1] = DS_U32( b + p );
+        if ( (unsigned)ds.modelOfs[i+1] > (unsigned)ds.modelsSize ) goto bad;
 	}
 	ds.progsSize = 0;
 	for ( i = 0; i < ds.numShaders; i++ ) {
@@ -235,7 +261,15 @@ static qboolean DS_LoadTextures( void ) {
 		ds.progsSize += n;
 		p += 8 + n;
 	}
-	free( b );
+	/* Keep the first frame fallback in file order. A sprite program can
+     * request many shaders in a single frame, even when none change. */
+    memset(ds.firstShader, -1, sizeof ds.firstShader);
+    for (i=ds.numShaders-1; i>=0; --i) {
+        int bucket=(ds.shaders[i].key >> 4) & 511;
+        ds.shaders[i].next=ds.firstShader[bucket];
+        ds.firstShader[bucket]=i;
+    }
+    free( b );
 	fprintf(stderr, "Orcs & Elves DS: %d textures, %d palettes, %d shaders, %d models\n", ds.numTex, ds.numPal,
 		ds.numShaders, ds.models ? ds.numModels : 0 );
 	return qtrue;
@@ -250,7 +284,7 @@ bad:
 /* the shader of id and frame (key id * 16 + frame; frame 0, the first of the id, when there is none) */
 static int DS_ShaderIndex( int id, int frame ) {
 	int i, first = -1;
-	for ( i = 0; i < ds.numShaders; i++ ) {
+	for ( i = ds.firstShader[id & 511]; i >= 0; i=ds.shaders[i].next ) {
 		if ( ( ds.shaders[i].key & 0xfff0 ) != ( id & 0xfff ) * 16 ) {
 			continue;
 		}
@@ -284,24 +318,31 @@ static void DS_UploadTexture( dsMat_t *m ) {
 	byte				*px = NULL, *rgba;
 	int					pxSize = 0, bw, bh, x, y;
 
-	if ( t && t->start < t->end && t->end <= ds.texelsSize ) {
-		px = DS_Lz10( ds.texels + t->start, t->end - t->start, &pxSize );
-	}
-	bw = t ? 8 << t->sLog : 8;
-	bh = t ? 8 << t->tLog : 8;
+	/* The ROM already provides random access. Don't keep a second 1.1 MiB
+     * copy of textures/texels.bin in the S60 application heap. */
+    if (!t || t->start < 0 || t->end <= t->start || t->end-t->start > 512*1024) return;
+    int packed=t->end-t->start;
+    byte *stream=malloc(packed);
+    if (!stream) { ds.outOfMemory=1; return; }
+    if (!Nds_slice("textures/texels.bin",t->start,stream,packed))
+        px = DS_Lz10(stream,packed,&pxSize);
+    free(stream);
+    if (!px) { ds.outOfMemory=1; return; }
+    byte palette[256][3];
+    static const int paletteSize[16]={0,32,4,16,256,0,8};
+    int colors=paletteSize[t->fmt];
+    for (int i=0;i<colors;i++) DS_PalColor(sh->pal,i,palette[i]);
+	bw = 8 << t->sLog;
+	bh = 8 << t->tLog;
 	if (m->imgW>1024 || m->imgH>1024) {free(px);return;}
     rgba = malloc((size_t)m->imgW * m->imgH * 4);
-    if (!rgba) {free(px);return;}
+    if (!rgba) {ds.outOfMemory=1;free(px);return;}
 	for ( y = 0; y < m->imgH; y++ ) {
 		for ( x = 0; x < m->imgW; x++ ) {
 			byte	*o = rgba + ( y * m->imgW + x ) * 4;
 			int		sx = x < bw ? x : 2 * bw - 1 - x, sy = y < bh ? y : 2 * bh - 1 - y;
 			int		i, v, a = 255;
 
-			if ( !px || !t ) {
-				o[0] = o[2] = 255, o[1] = 0, o[3] = 255;
-				continue;
-			}
 			// rows are stored w texels long (the game lays them out at the VRAM width itself);
 			// past the stored texels the edge repeats
 			if ( sy >= t->h ) {
@@ -314,27 +355,27 @@ static void DS_UploadTexture( dsMat_t *m ) {
 			switch ( t->fmt ) {
 			case 1:		// A3I5
 				v = i < pxSize ? px[i] : 0;
-				DS_PalColor( sh->pal, v & 31, o );
+				memcpy(o, palette[v & 31],3);
 				a = ( v >> 5 ) * 255 / 7;
 				break;
 			case 2:		// 4 colours
 				v = i / 4 < pxSize ? ( px[i / 4] >> ( ( i & 3 ) * 2 ) ) & 3 : 0;
-				DS_PalColor( sh->pal, v, o );
+				memcpy(o, palette[v],3);
 				a = v == 0 && ( m->variant & DS_V_CLEAR0 ) ? 0 : 255;
 				break;
 			case 3:		// 16 colours
 				v = i / 2 < pxSize ? ( px[i / 2] >> ( ( i & 1 ) * 4 ) ) & 15 : 0;
-				DS_PalColor( sh->pal, v, o );
+				memcpy(o, palette[v],3);
 				a = v == 0 && ( m->variant & DS_V_CLEAR0 ) ? 0 : 255;
 				break;
 			case 4:		// 256 colours
 				v = i < pxSize ? px[i] : 0;
-				DS_PalColor( sh->pal, v, o );
+				memcpy(o, palette[v],3);
 				a = v == 0 && ( m->variant & DS_V_CLEAR0 ) ? 0 : 255;
 				break;
 			case 6:		// A5I3
 				v = i < pxSize ? px[i] : 0;
-				DS_PalColor( sh->pal, v & 7, o );
+				memcpy(o, palette[v & 7],3);
 				a = ( v >> 3 ) * 255 / 31;
 				break;
 			case 7:		// direct colour
@@ -355,6 +396,7 @@ static void DS_UploadTexture( dsMat_t *m ) {
 
     m->shader=DsGpu_upload(rgba,m->imgW,m->imgH,m->variant&DS_V_REPEAT,m->blend!=DS_OPAQUE);
     free(rgba);
+    if (!m->shader) ds.outOfMemory=1;
 }
 /* the material in a pool for a shader index, TEXIMAGE_PARAM and blend; NULL when it is full */
 static dsMat_t *DS_Material( const dsPool_t *pool, int sh, unsigned param, int blend, int cull ) {
@@ -400,7 +442,9 @@ static dsMat_t *DS_Material( const dsPool_t *pool, int sh, unsigned param, int b
 	m->cull = cull;
 	m->imgW = ( t ? 8 << t->sLog : 8 ) * ( ( variant & DS_V_FLIPS ) ? 2 : 1 );
 	m->imgH = ( t ? 8 << t->tLog : 8 ) * ( ( variant & DS_V_FLIPT ) ? 2 : 1 );
-	return m;
+	m->invW = 1.0f / m->imgW;
+    m->invH = 1.0f / m->imgH;
+    return m;
 }
 
 typedef struct {
@@ -412,27 +456,39 @@ static void DS_AddTri( dsMat_t *m, const dsVtx_t *a, const dsVtx_t *b, const dsV
 	const dsVtx_t	*v[3];
 	int				k;
 
-	if ( !m ) {
+	if ( !m || ds.outOfMemory ) {
 		return;
 	}
-	v[0] = a, v[1] = b, v[2] = c;
+	/* Any new triangle may replace a cached model at this offset. */
+    if (m->models) {
+        dsModelCache_t *cache=m->models;
+        while (cache->used) {
+            dsModelRange_t *last=&cache->range[cache->used-1];
+            if (last->first + last->count <= m->numVerts) break;
+            --cache->used;
+        }
+    }
+    v[0] = a, v[1] = b, v[2] = c;
 	if ( m->numVerts + 3 > m->maxVerts ) {
-		int			n = m->maxVerts ? m->maxVerts * 2 : 48;
+		int n = m->maxVerts ? m->maxVerts + (m->maxVerts >> 1) : 24;
+        if (n > 262144) { ds.outOfMemory=1; return; }
 		DsVertex	*p = realloc( m->verts, n * sizeof( DsVertex ) );
 		if ( !p ) {
+            ds.outOfMemory=1;
 			return;
 		}
 		m->verts = p;
 		m->maxVerts = n;
 	}
-	for ( k = 0; k < 3; k++ ) {
+	ds.verticesWritten+=3;
+    for ( k = 0; k < 3; k++ ) {
 		DsVertex *o = &m->verts[m->numVerts++];
 		// DS (x east, y south, z up) -> Quake 3 (y north)
 		o->xyz[0] = v[k]->xyz[0];
 		o->xyz[1] = -v[k]->xyz[1];
 		o->xyz[2] = v[k]->xyz[2];
-		o->st[0] = v[k]->s / m->imgW;
-		o->st[1] = v[k]->t / m->imgH;
+		o->st[0] = v[k]->s * m->invW;
+		o->st[1] = v[k]->t * m->invH;
 		Com_Memcpy( o->modulate, v[k]->color, 4 );
 	}
 }
@@ -458,28 +514,29 @@ static void DS_MatIdentity( float *m ) {
 	m[0] = m[5] = m[10] = m[15] = 1;
 }
 
+/* Premultiplication by these affine transforms only affects specific
+ * rows. Avoid full 4x4 software floating point products on ARM. */
 static void DS_Scale( float *m, float x, float y, float z ) {
-	float a[16];
-	DS_MatIdentity( a );
-	a[0] = x, a[5] = y, a[10] = z;
-	DS_MatMul( m, a );
+    for (int i=0;i<3;i++) {
+        m[i] *= x;
+        m[4+i] *= y;
+        m[8+i] *= z;
+    }
 }
 
 static void DS_Translate( float *m, float x, float y, float z ) {
-	float a[16];
-	DS_MatIdentity( a );
-	a[12] = x, a[13] = y, a[14] = z;
-	DS_MatMul( m, a );
+    for (int i=0;i<3;i++)
+        m[12+i] += x*m[i] + y*m[4+i] + z*m[8+i];
 }
 
-/* about the X (axis 0), Y or Z axis by angle (1024 a turn), as the game's MULT_3x3s */
 static void DS_Rotate( float *m, int axis, int angle ) {
-	float	a[16], s = dsSin[angle & 1023], c = dsSin[( angle + 256 ) & 1023];
-	int		i = ( axis + 1 ) % 3, j = ( axis + 2 ) % 3;
-	DS_MatIdentity( a );
-	a[i * 4 + i] = c, a[i * 4 + j] = s;
-	a[j * 4 + i] = -s, a[j * 4 + j] = c;
-	DS_MatMul( m, a );
+    float s=dsSin[angle & 1023], c=dsSin[(angle+256)&1023];
+    int i=((axis+1)%3)*4, j=((axis+2)%3)*4;
+    for (int k=0;k<3;k++) {
+        float a=m[i+k], b=m[j+k];
+        m[i+k]=c*a+s*b;
+        m[j+k]=c*b-s*a;
+    }
 }
 
 static void DS_Transform( const float *m, float x, float y, float z, float *out ) {
@@ -531,6 +588,7 @@ static void DS_RunList( const byte *b, int size, const dsRun_t *run ) {
 	int			sp = 0, p = 0, prim = 0, n = 0, total = 0, texSh = run->fixedSh, polyAlpha = 31, cull = run->cull, k;
 	unsigned	texParam = run->fixedParam;
 	float		vx = 0, vy = 0, vz = 0;
+    dsMat_t *mat=NULL;
 
 	Com_Memcpy( m, run->m, sizeof( m ) );
 	Com_Memset( &v, 0, sizeof( v ) );
@@ -619,6 +677,7 @@ static void DS_RunList( const byte *b, int size, const dsRun_t *run ) {
 				vtx = qtrue;
 				break;
 			case 0x29:
+				mat=NULL;
 				polyAlpha = ( P( 0 ) >> 16 ) & 31;
 				cull = DS_CullOf( ( P( 0 ) >> 6 ) & 3 );
 				break;
@@ -626,6 +685,7 @@ static void DS_RunList( const byte *b, int size, const dsRun_t *run ) {
 				if ( run->fixedSh >= 0 ) {
 					break;
 				}
+				mat=NULL;
 				texParam = (unsigned)P( 0 );
 				texSh = -1;
 				for ( i = 0; i < run->numPatches; i++ ) {
@@ -651,11 +711,11 @@ static void DS_RunList( const byte *b, int size, const dsRun_t *run ) {
 			}
 			DS_Transform( m, vx, vy, vz, v.xyz );
 			{
-				int		alpha = ( polyAlpha ? polyAlpha : 31 ) * run->alpha / 31;
-				dsMat_t	*mat;
-
-				v.color[3] = (byte)( alpha * 255 / 31 );
-				mat = DS_Material( run->pool, texSh, texParam, alpha < 31 ? DS_BLEND : DS_OPAQUE, cull );
+                if (!mat) {
+                    int alpha = (polyAlpha ? polyAlpha : 31) * run->alpha / 31;
+                    v.color[3] = (byte)(alpha * 255 / 31);
+                    mat = DS_Material(run->pool, texSh, texParam, alpha < 31 ? DS_BLEND : DS_OPAQUE, cull);
+                }
 				total++;
 				switch ( prim ) {
 				case 0:		// triangles
@@ -728,9 +788,10 @@ static void DS_LightAt( float x, float y, byte *out ) {
  * (0x0204bce0): constant, sawtooth, sine, square or random between low and high (+ bias), << 12 */
 static int DS_Expr( const byte *e, int bias, int time ) {
 	int type = e[0] & 15, phase = ( e[0] & 0xf0 ) << 4, period = e[3] << 5, u;
-	int lo = ( e[1] + bias ) << 12, hi = ( e[2] + bias ) << 12;
+	int lo = ( e[1] + bias ) * 4096, hi = ( e[2] + bias ) * 4096;
+    if (!type) return lo;
 
-	u = ( phase + ( period ? (int)( ( (long long)time << 12 ) / period ) : 0 ) ) & 0xfff;
+	u = ( phase + ( period ? (int)( ( (long long)time * 4096 ) / period ) : 0 ) ) & 0xfff;
 	switch ( type ) {
 	case 1:
 		return lo + (int)( ( (long long)u * ( hi - lo ) ) >> 12 );
@@ -789,7 +850,20 @@ static void DS_ProgDraw( int kind, const float *m, int sh, unsigned param, const
 			ds.modelOfs[kind + 1] > ds.modelsSize ) {
 			return;
 		}
-		pool.mats = ds.dyn;
+		int first=mat->numVerts, before=ds.verticesWritten;
+        if(!mat->models) mat->models=calloc(1,sizeof *mat->models);
+        dsModelCache_t *cache=mat->models;
+        if (cache) {
+            for(int i=0;i<cache->used;i++) {
+                const dsModelRange_t *v=&cache->range[i];
+                if(v->first==first && v->kind==kind && v->alpha==alpha &&
+                   !memcmp(v->color,color,3) && !memcmp(v->matrix,m,sizeof v->matrix)) {
+                    mat->numVerts+=v->count;
+                    return;
+                }
+            }
+        }
+        pool.mats = ds.dyn;
 		pool.num = &ds.numDyn;
 		pool.max = DS_MAX_DYN;
 		Com_Memset( &run, 0, sizeof( run ) );
@@ -801,6 +875,15 @@ static void DS_ProgDraw( int kind, const float *m, int sh, unsigned param, const
 		run.cull = cull;
 		Com_Memcpy( run.m, m, sizeof( run.m ) );
 		DS_RunList( ds.models + ds.modelOfs[kind], ds.modelOfs[kind + 1] - ds.modelOfs[kind], &run );
+        /* A model switching polygon mode can span several materials.
+         * Only reuse a range if all of its vertices went into this one. */
+        int count=mat->numVerts-first;
+        if(cache && cache->used<MODEL_RANGES && count>0 && count==ds.verticesWritten-before) {
+            dsModelRange_t *v=&cache->range[cache->used++];
+            v->first=first; v->count=count; v->kind=kind; v->alpha=alpha;
+            memcpy(v->color,color,3);
+            memcpy(v->matrix,m,sizeof v->matrix);
+        }
 		return;
 	}
 	if ( !t ) {
@@ -1043,11 +1126,13 @@ static void DS_DrawSprite( const dsSprite_t *s, int time, const vec3_t right ) {
 	}
 	// in the game's order (0x02048110): the place, then the turns (GX: the last one applies first)
 	DS_MatIdentity( base );
-	DS_Translate( base, (float)s->x, (float)s->y, s->z + ( ( s->info & 0x2000000 ) ? 32.0f : -32.0f ) );
+	base[12]=(float)s->x;
+    base[13]=(float)s->y;
+    base[14]=s->z + ( ( s->info & 0x2000000 ) ? 32.0f : -32.0f );
 	if ( s->info & 0x2000000 ) {
 		DS_Rotate( base, 0, 512 );		// hanging: upside down, from above
 	}
-	DS_Rotate( base, 2, s->angle );
+	if (s->angle) DS_Rotate( base, 2, s->angle );
 	if ( s->scale && s->scale != 64 ) {
 		DS_Scale( base, s->scale / 64.0f, s->scale / 64.0f, s->scale / 64.0f );
 	}
@@ -1088,26 +1173,39 @@ static void releaseMap(void)
     for(int i=0;i<ds.numMats+ds.numDyn;i++) {
         dsMat_t *m=i<ds.numMats?ds.mats+i:ds.dyn+i-ds.numMats;
         free(m->verts);
+        free(m->models);
         free(m->blocks);
         DsGpu_delete(m->shader);
     }
+    free(ds.gx);
+    ds.gx=NULL;
+    ds.meshReady=ds.outOfMemory=0;
     ds.numMats=ds.numDyn=ds.numTris=ds.numLeaves=ds.hasLight=0;
     loaded=-1;
 }
 void DsScene_shutdown(void)
 {
     releaseMap();
+    failedMap=-1;
     DS_FreeTextures();
     DsGpu_close();
     Nds_close();
 }
 static void indexBlocks(dsMat_t *m)
 {
-    if(!m->numVerts) return;
-    DsVertex *trimmed=realloc(m->verts,m->numVerts*sizeof(*trimmed));
-    if(trimmed) {m->verts=trimmed; m->maxVerts=m->numVerts;}
-    m->blocks=calloc((m->numVerts+BLOCK_VERTICES-1)/BLOCK_VERTICES,sizeof(Bounds));
-    if(!m->blocks) return;
+    if(m->numVerts<=BLOCK_VERTICES) return;
+    int count=(m->numVerts+BLOCK_VERTICES-1)/BLOCK_VERTICES;
+    if(count>m->capacity) {
+        Bounds *b=realloc(m->blocks,count*sizeof(Bounds));
+        if(!b) {
+            free(m->blocks);
+            m->blocks=NULL;
+            m->capacity=0;
+            return;
+        }
+        m->blocks=b;
+        m->capacity=count;
+    }
     for(int i=0;i<m->numVerts;i+=BLOCK_VERTICES) {
         int loX=65536,loY=65536,hiX=-65536,hiY=-65536;
         for(int j=i;j<m->numVerts && j<i+BLOCK_VERTICES;j++) {
@@ -1132,7 +1230,7 @@ static void submit(dsMat_t *m,const Render *r)
     int ac=abs(c+s),as=abs(c-s);
     for(int i=0;i<m->numVerts;i+=BLOCK_VERTICES) {
         int draw=1;
-        if(m->blocks) {
+        if(m->blocks && m->numVerts>BLOCK_VERTICES) {
             const Bounds *b=&m->blocks[i/BLOCK_VERTICES];
             int x=b->x-r->viewX,y=b->y-r->viewY;
             int forward=x*c-y*s,side=x*s+y*c;
@@ -1141,7 +1239,10 @@ static void submit(dsMat_t *m,const Render *r)
         }
         if(draw && start<0) {
             if(!bound) {
-                if(m->sh>=0 && !m->shader) DS_UploadTexture(m);
+                if(m->sh>=0 && !m->shader) {
+                    DS_UploadTexture(m);
+                    if(!m->shader) return;
+                }
                 DsGpu_material(m->verts,m->shader,m->blend,m->cull);
                 bound=1;
             }
@@ -1154,56 +1255,87 @@ static void submit(dsMat_t *m,const Render *r)
     }
     if(start>=0) DsGpu_draw(start,m->numVerts-start);
 }
-static int loadMap(const char *name,int id)
+static int loadMap(const char *name,Render *r)
 {
     char path[80];
-    int lzSize=0,rawSize=0,o;
-    dsPool_t pool;
-    dsRun_t run;
-    releaseMap();
-    if(!name || !DS_LoadTextures())return 0;
+    int rawSize=0, size=0, pos=0, node=0;
+    if(!name || r->numNodes<1 || r->numNodes>DS_NODE_COUNT || !DS_LoadTextures())return 0;
     snprintf(path,sizeof path,"maps/%s.lz",name);
     byte *raw=DS_LoadFile(path,&rawSize);
-    byte *lz=raw?Nds_lz10(raw,rawSize,&lzSize):NULL;
+    ds.gx=raw?Nds_lz10(raw,rawSize,&size):NULL;
     free(raw);
-    if(!lz)return 0;
+    if(!ds.gx)return 0;
     snprintf(path,sizeof path,"maps/%s.light",name);
     ds.hasLight=!Nds_slice(path,0,ds.light,sizeof ds.light);
-    o=0;
-	// one block per leaf: header size, list size, patches { list offset (TEXIMAGE_PARAM), its
-	// PLTT_BASE, shader id }, then the list
-	pool.mats = ds.mats;
-	pool.num = &ds.numMats;
-	pool.max = DS_MAX_MATS;
-	Com_Memset( &run, 0, sizeof( run ) );
-	run.pool = &pool;
-	run.fixedSh = -1;
-	run.color[0] = run.color[1] = run.color[2] = 255;
-	run.alpha = 31;
-	run.cull = DS_CULL_NONE;
-	DS_MatIdentity( run.m );
-	while ( o + 12 <= lzSize ) {
-		int hdr = (int)DS_U32( lz + o ), size = (int)DS_U32( lz + o + 4 ), np = (int)DS_U32( lz + o + 8 );
-		if ( hdr < 12 || size < 0 || np < 0 || np > (hdr-12)/12 || hdr>lzSize-o || size>lzSize-o-hdr ) {
-			fprintf(stderr, S_COLOR_YELLOW "%s.lz: unexpected block at %d\n", name, o );
-			free(lz);releaseMap();return 0;
-		}
-		run.patches = lz + o + 12;
-		run.numPatches = np;
-		DS_RunList( lz + o + hdr, size, &run );
-		ds.numLeaves++;
-		o += hdr + size;
-	}
-	for ( o = 0; o < ds.numMats; o++ ) {
-		indexBlocks(&ds.mats[o]);
-		ds.numTris += ds.mats[o].numVerts / 3;
-	}
 
-    free(lz);
-    if(!ds.numTris) { releaseMap();return 0; }
-    loaded=id;
-    fprintf(stderr,"DS %s: %d leaves, %d triangles, %d materials\n",name,ds.numLeaves,ds.numTris,ds.numMats);
+    /* Each .lz entry belongs to the next leaf node of the corresponding
+     * .bsp. Check all extents before keeping offsets for later frames. */
+    while (pos+12<=size) {
+        const byte *p=ds.gx+pos;
+        unsigned hdr=DS_U32(p), bytes=DS_U32(p+4), count=DS_U32(p+8);
+        while(node<r->numNodes && (r->nodes[node].args1&0x30000)) node++;
+        if (node>=r->numNodes || node>=DS_NODE_COUNT || hdr<12 || hdr>(unsigned)(size-pos) ||
+            bytes>(unsigned)(size-pos)-hdr || count>(hdr-12)/12) return 0;
+        dsLeaf_t *l=&ds.leaves[ds.numLeaves++];
+        l->node=node++;
+        l->list=p+hdr;
+        l->size=bytes;
+        l->patches=p+12;
+        l->numPatches=count;
+        pos+=hdr+bytes;
+    }
+    while(node<r->numNodes && (r->nodes[node].args1&0x30000)) node++;
+    if(pos!=size || !ds.numLeaves || node!=r->numNodes)return 0;
+    loaded=r->mapId;
+    fprintf(stderr,"DS %s: %d leaves (%d bytes)\n",name,ds.numLeaves,size);
     return 1;
+}
+
+/* The software pass has already clipped the BSP and linked its visible
+ * leaves. Keep nearby leaves too, for meshes overhanging a partition.
+ * Keep one batch per material and reuse the expanded batches across frames
+ * until visibility changes. Most of the map stays in compact GX form. */
+static void staticGeometry(Render *r)
+{
+    byte visible[DS_NODE_COUNT];
+    memset(visible,0,sizeof visible);
+    if(r->rSkipBSP || r->rSkipCull || !r->leavesDrawn) {
+        memset(visible,1,sizeof visible);
+    } else {
+        const Node *head=&r->leafSentinel;
+        for(const Node *n=head->visNext;n!=head;n=n->visNext)
+            visible[n-r->nodes]=1;
+        for(int i=0;i<ds.numLeaves;i++) {
+            int k=ds.leaves[i].node;
+            const uint16_t *b=r->nodes[k].bbox;
+            if(r->viewX>=b[0]-80 && r->viewX<=b[2]+80 &&
+               r->viewY>=b[1]-80 && r->viewY<=b[3]+80) visible[k]=1;
+        }
+    }
+    if(ds.meshReady && !memcmp(ds.visible,visible,sizeof visible))return;
+    memcpy(ds.visible,visible,sizeof visible);
+    dsPool_t pool={ds.mats,&ds.numMats,DS_MAX_MATS};
+    dsRun_t run;
+    memset(&run,0,sizeof run);
+    run.pool=&pool;
+    run.fixedSh=-1;
+    run.color[0]=run.color[1]=run.color[2]=255;
+    run.alpha=31;
+    DS_MatIdentity(run.m);
+    for(int i=0;i<ds.numMats;i++) ds.mats[i].numVerts=0;
+    for(int i=0;i<ds.numLeaves && !ds.outOfMemory;i++) {
+        const dsLeaf_t *l=&ds.leaves[i];
+        if(!visible[l->node]) continue;
+        run.patches=l->patches;
+        run.numPatches=l->numPatches;
+        DS_RunList(l->list,l->size,&run);
+    }
+    ds.numTris=0;
+    for(int i=0;i<ds.numMats;i++) {
+        indexBlocks(ds.mats+i);
+        ds.numTris+=ds.mats[i].numVerts/3;
+    }
+    ds.meshReady=1;
 }
 
 static int visible(int x,int y,const Render *r,int pad)
@@ -1222,6 +1354,10 @@ static void liveObjects(Render *r,int now,vec3_t right)
     for(int i=0;i<r->numSprites;i++){
         const Sprite *sp=r->sprites+i;
         if(!(sp->info&255) || (sp->info&0x10000) || !visible(sp->x,sp->y,r,144))continue;
+        /* Monsters may be visible through a partial opening even when the
+         * software wall test considers their whole leaf occluded. */
+        if(sp->node && !ds.visible[sp->node-r->nodes] &&
+           !(sp->ent && (sp->ent->monster || (sp->ent->def && sp->ent->def->eType==2))))continue;
         s.x=sp->x; s.y=sp->y; s.z=sp->z;
         s.info=DsSprite_info(sp);
         s.angle=(s.info&0x8000)?768:(s.info&0x10000)?256:(s.info&0x40000)?512:0;
@@ -1255,20 +1391,20 @@ int DsScene_active(void){return fast;}
 int DsScene_begin(Render *r)
 {
     fast=0;
-    if(!DsMap_name(r->mapId))return 0;
+    const char *name=DsMap_name(r->mapId);
+    /* Release the previous meshes and GL names before allocating a new target. */
+    if(loaded!=-1 && loaded!=r->mapId) releaseMap();
+    if(!name || failedMap==r->mapId)return 0;
+    failedMap=-1;
     float c=r->viewMatrix[0]*(1.0f/65536),s=-r->viewMatrix[1]*(1.0f/65536);
     if(!DsGpu_begin(r->viewW,r->viewH,r->viewX,-r->viewY,r->viewZ,c,s))return 0;
     if(loaded!=r->mapId) {
         for(int i=0;i<1024;i++)dsSin[i]=r->sinTable[i]*(1.0f/65536);
-        if(!loadMap(DsMap_name(r->mapId),r->mapId))return 0;
-    }
-    vec3_t right={s,c,0};
-    liveObjects(r,r->frameTime,right);
-    for(int pass=0;pass<3;pass++) {
-        for(int i=0;i<ds.numMats+ds.numDyn;i++){
-            dsMat_t *m=i<ds.numMats?ds.mats+i:ds.dyn+i-ds.numMats;
-            if(m->blend!=pass || !m->numVerts)continue;
-            submit(m,r);
+        if(!loadMap(name,r)) {
+            fprintf(stderr,"DS scene failed to load %s, using software\n",name);
+            releaseMap();
+            failedMap=r->mapId;
+            return 0;
         }
     }
     fast=1;
@@ -1276,6 +1412,23 @@ int DsScene_begin(Render *r)
 }
 void DsScene_end(Render *r)
 {
-    if(fast)DsGpu_read(r->framebuffer,r->dib->nPitch/2,r->clipX0,r->clipY0,r->clipX1,r->clipY1);
+    if(!fast)return;
+    vec3_t right={-r->viewMatrix[1]*(1.0f/65536),r->viewMatrix[0]*(1.0f/65536),0};
+    ds.verticesWritten=0;
+    staticGeometry(r);
+    if(!ds.outOfMemory) liveObjects(r,r->frameTime,right);
+    for(int pass=0;pass<3 && !ds.outOfMemory;pass++) {
+        for(int i=0;i<ds.numMats+ds.numDyn && !ds.outOfMemory;i++){
+            dsMat_t *m=i<ds.numMats?ds.mats+i:ds.dyn+i-ds.numMats;
+            if(m->blend!=pass || !m->numVerts)continue;
+            submit(m,r);
+        }
+    }
+    DsGpu_read(r->framebuffer,r->dib->nPitch/2,r->clipX0,r->clipY0,r->clipX1,r->clipY1);
     fast=0;
+    if(ds.outOfMemory) {
+        fprintf(stderr,"DS scene %d resource allocation failed, using software\n",loaded);
+        failedMap=loaded;
+        releaseMap();
+    }
 }

@@ -4,7 +4,7 @@
  * Never touch the destination while browsing, confirming or playing the intro. */
 #include <stdio.h>
 #ifdef __SYMBIAN32__
-#include <unistd.h>
+#include "file_s60.h"
 #endif
 #include "game.h"
 #include "ds_local.h"
@@ -16,7 +16,7 @@ static char saveNames[][16] = { "SaveData1", "SaveData2", "SaveData3", "SaveData
 static char configs[][16] = { "Config1", "Config2", "Config3", "Config" };
 static char scratch[] = "SaveData.tmp";
 static int active = SAVE_SLOT_NONE, choice, target = SAVE_SLOT_NONE;
-static int fresh, writeOK;
+static int fresh, writeOK = 1;
 
 static int valid(int slot) { return slot >= 0 && slot < SAVE_SLOT_COUNT; }
 static int indexOf(int slot) { return valid(slot) ? slot : SAVE_SLOT_COUNT; }
@@ -24,14 +24,17 @@ static int indexOf(int slot) { return valid(slot) ? slot : SAVE_SLOT_COUNT; }
 /* Plat_dataPath returns a single reusable buffer. */
 static int moveData(const char *from, const char *to)
 {
+#ifdef __SYMBIAN32__
+	return OeS60_MoveData(from, to);
+#else
 	char src[512];
 	snprintf(src, sizeof src, "%s", Plat_dataPath(from));
 	return rename(src, Plat_dataPath(to)) == 0;
+#endif
 }
 
-static char *saveName(int slot)
+static char *recoverFile(char *name)
 {
-	char *name = saveNames[indexOf(slot)];
 	if (!Plat_fileExists(name)) {
 		char old[24];
 		snprintf(old, sizeof old, "%s.old", name);
@@ -40,10 +43,13 @@ static char *saveName(int slot)
 	return name;
 }
 
+static char *saveName(int slot) { return recoverFile(saveNames[indexOf(slot)]); }
+
 void SaveSlots_leave(void)
 {
 	active = target = SAVE_SLOT_NONE;
 	fresh = 0;
+	writeOK = 1;
 }
 
 int SaveSlots_active(void) { return active; }
@@ -51,7 +57,7 @@ int SaveSlots_choice(void) { return choice; }
 int SaveSlots_fresh(void) { return fresh; }
 int SaveSlots_lastWriteOK(void) { return writeOK; }
 char *SaveSlots_name(void) { return saveName(active); }
-char *SaveSlots_config(void) { return configs[indexOf(active)]; }
+char *SaveSlots_config(void) { return recoverFile(configs[indexOf(active)]); }
 void SaveSlots_choose(int slot) { if (valid(slot)) choice = slot; }
 
 void SaveSlots_new(void)
@@ -67,6 +73,7 @@ int SaveSlots_load(void)
 	active = choice;
 	target = SAVE_SLOT_NONE;
 	fresh = 0;
+	writeOK = 1;
 	return 1;
 }
 
@@ -120,11 +127,15 @@ uint32_t SaveSlots_collectibles(void)
 char *SaveSlots_stage(void)
 {
 	char *src = saveName(active);
-	FILE *in, *out;
-	int ok = 1;
 	writeOK = 0;
 	if (Plat_fileExists(scratch) && Plat_fileRemove(scratch) != 0) return NULL;
-	if (fresh || !Plat_fileExists(src)) return scratch;
+	if (fresh) return scratch;
+	if (!Plat_fileExists(src)) return valid(active) ? NULL : scratch;
+#ifdef __SYMBIAN32__
+	return OeS60_CopySave(src, scratch, SaveFile_totalSize()) ? scratch : NULL;
+#else
+	FILE *in, *out;
+	int ok = 1;
 	in = fopen(Plat_dataPath(src), "rb");
 	if (!in) return NULL;
 	out = fopen(Plat_dataPath(scratch), "wb");
@@ -144,26 +155,63 @@ char *SaveSlots_stage(void)
 	if (fclose(out) != 0) ok = 0;
 	fclose(in);
 	return ok ? scratch : NULL;
+#endif
 }
 
-int SaveSlots_commit(int ok)
-{
-	int dst = valid(target) ? target : active;
-	char *name = saveName(dst);
+/* Keep the previous config until the corresponding campaign has been
+ * published. A failed rollback leaves a .old file recoverable on next use. */
+typedef struct {
+	char *name;
 	char old[24];
-	int existed = Plat_fileExists(name);
-	target = SAVE_SLOT_NONE;
-	if (!ok) return 0;
-	snprintf(old, sizeof old, "%s.old", name);
-	if (existed) {
-		if (Plat_fileExists(old) && Plat_fileRemove(old) != 0) return 0;
-		if (!moveData(name, old)) return 0;
+	int existed;
+} Backup;
+
+static int replaceFile(Backup *backup, char *name, const char *path)
+{
+	backup->name = name;
+	backup->existed = Plat_fileExists(name);
+	snprintf(backup->old, sizeof backup->old, "%s.old", name);
+	if (Plat_fileExists(backup->old)) {
+		if (!backup->existed || Plat_fileRemove(backup->old) != 0) return 0;
 	}
-	if (!moveData(scratch, name)) {
-		if (existed) moveData(old, name);
+	if (backup->existed && !moveData(name, backup->old)) return 0;
+	if (!moveData(path, name)) {
+		if (backup->existed) moveData(backup->old, name);
 		return 0;
 	}
-	if (existed) Plat_fileRemove(old);
+	return 1;
+}
+
+int SaveSlots_commitConfig(const char *configPath)
+{
+	Backup cfg;
+	if (!configPath || !replaceFile(&cfg, SaveSlots_config(), configPath)) {
+		writeOK = 0;
+		return 0;
+	}
+	if (cfg.existed) Plat_fileRemove(cfg.old);
+	return 1;
+}
+
+int SaveSlots_commit(int ok, const char *configPath)
+{
+	int dst = valid(target) ? target : active;
+	Backup data, cfg;
+	target = SAVE_SLOT_NONE;
+	writeOK = 0;
+	if (ok && configPath)
+		ok = replaceFile(&cfg, recoverFile(configs[indexOf(dst)]), configPath);
+	if (ok && !replaceFile(&data, saveName(dst), scratch)) {
+		if (configPath && Plat_fileRemove(cfg.name) == 0 && cfg.existed)
+			moveData(cfg.old, cfg.name);
+		ok = 0;
+	}
+	if (!ok) {
+		Plat_fileRemove(scratch);
+		return 0;
+	}
+	if (data.existed) Plat_fileRemove(data.old);
+	if (configPath && cfg.existed) Plat_fileRemove(cfg.old);
 	active = dst;
 	fresh = 0;
 	writeOK = 1;

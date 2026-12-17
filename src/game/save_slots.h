@@ -32,7 +32,8 @@ int SaveSlots_fresh(void);
 char *SaveSlots_name(void);
 char *SaveSlots_config(void);
 char *SaveSlots_stage(void);
-int SaveSlots_commit(int ok);
+int SaveSlots_commit(int ok, const char *configPath);
+int SaveSlots_commitConfig(const char *configPath);
 int SaveSlots_lastWriteOK(void);
 
 #endif

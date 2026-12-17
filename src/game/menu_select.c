@@ -834,6 +834,7 @@ int Menus_select(void *menus, int menuId, int item)
 			return 0;
 		}
 		if (choice == 1) {
+			if (!Game_hasSaveData(menu->game)) return 0x71;
 			Canvas_loadState(menu->canvas, 2, S(MOD_S_RESTARTING));
 			return 0;
 		}
@@ -844,6 +845,7 @@ int Menus_select(void *menus, int menuId, int item)
 	case 0x73: /* restart level? */
 		if (action != 1)
 			return 100;
+		if (!Game_hasSaveData(menu->game)) return 0x71;
 		Canvas_loadState(menu->canvas, 2, S(MOD_S_LOADING_GAME));
 		Hud_addMessage(menu->app->hud, S(MOD_S_GAME_LOADED), 0);
 		return 0;

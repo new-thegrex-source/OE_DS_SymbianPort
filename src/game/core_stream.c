@@ -233,15 +233,20 @@ int File_tell(File *f)
 /* 0x000244b4  (named after its loaders' stream; it seeks the read file) */
 void InputStream_seek(File *f, int whence, int off)
 {
-	IFILE_Seek(f->file, whence, off);
+	if (whence == _SEEK_CURRENT && !off) return;
+	if (IFILE_Seek(f->file, whence, off) != SUCCESS)
+		f->error = FILE_ERR_SHORT_READ;
 }
 
-/* Read n bytes; only a read of nothing at all counts as an error. Bytes not
- * read stay 0 here (the original left them as stack garbage). */
+/* A partial primitive is not valid input. The reader initializes all bytes
+ * to zero, including those after the first failed read or seek. */
 static void file_read(File *s, void *buf, int n)
 {
-	if (IFILE_Read(s->file, buf, (uint32_t)n) == 0)
+	if (s->error) return;
+	if (IFILE_Read(s->file, buf, (uint32_t)n) != n) {
+		memset(buf, 0, (size_t)n);
 		s->error = FILE_ERR_SHORT_READ;
+	}
 }
 
 /* 0x0001ff60 */
@@ -303,16 +308,24 @@ OutputStream *OutputStream_ctor(OutputStream *os, Applet *app)
 	return os;
 }
 
-/* 0x000019bc  Write the buffered bytes; on failure error = IFileMgr last error. */
+static void outputFailed(OutputStream *os)
+{
+	os->error = IFILEMGR_GetLastError(os->app->fileMgr);
+	if (!os->error) os->error = EFAILED;
+}
+
+/* A short write may already have changed the file. Do not retry the same
+ * buffer from a later write or the destructor. */
 int OutputStream_flush(OutputStream *os)
 {
 	int n = os->buffered;
+	if (os->error) return 0;
 	if (n > 0) {
-		os->written += n;
-		if (os->noWrite == 0 && (int)IFILE_Write(os->file, os->buf, (uint32_t)n) < 1) {
-			os->error = IFILEMGR_GetLastError(os->app->fileMgr);
+		if (!os->noWrite && IFILE_Write(os->file, os->buf, (uint32_t)n) != (uint32_t)n) {
+			outputFailed(os);
 			return 0;
 		}
+		os->written += n;
 		os->buffered = 0;
 	}
 	return 1;
@@ -358,8 +371,7 @@ int File_open(OutputStream *file, char *name, int mode)
 	file->file = IFILEMGR_OpenFile(fm, name, mode);
 	if (file->file != NULL)
 		return 1;
-	file->error = IFILEMGR_GetLastError(fm);
-	IFILEMGR_Remove(fm, name);
+	outputFailed(file);
 	return 0;
 }
 
@@ -367,6 +379,7 @@ int File_open(OutputStream *file, char *name, int mode)
 void OutputStream_write(OutputStream *os, void *data, int n)
 {
 	const uint8_t *p = data;
+	if (os->error) return;
 	for (;;) {
 		int room;
 		if (os->buffered + n <= 0x100) {
@@ -401,12 +414,20 @@ void OutputStream_seek(OutputStream *os, int whence, int off)
 {
 	if (!OutputStream_flush(os))
 		return;
+	if (whence == _SEEK_CURRENT && !off) return;
 	if (os->noWrite == 0) {
+		int pos;
 		if (IFILE_Seek(os->file, whence, off) != SUCCESS) {
-			os->error = IFILEMGR_GetLastError(os->app->fileMgr);
+			outputFailed(os);
 			return;
 		}
-		os->written = IFILE_Seek(os->file, _SEEK_CURRENT, 0); /* current position */
+		pos = IFILE_Seek(os->file, _SEEK_CURRENT, 0);
+		if (pos < 0 || (whence == _SEEK_START && pos != off) ||
+		    (whence == _SEEK_CURRENT && pos != os->written + off)) {
+			outputFailed(os);
+			return;
+		}
+		os->written = pos;
 	} else if (whence == _SEEK_START) {
 		os->written = off;
 	} else if (whence == _SEEK_CURRENT) {
@@ -420,9 +441,11 @@ void OutStream_writeDirect(void *os, void *buf, int n)
 	OutputStream *o = os;
 	if (!OutputStream_flush(o))
 		return;
+	if (!o->noWrite && IFILE_Write(o->file, buf, (uint32_t)n) != (uint32_t)n) {
+		outputFailed(o);
+		return;
+	}
 	o->written += n;
-	if (o->noWrite == 0 && (int)IFILE_Write(o->file, buf, (uint32_t)n) < 1)
-		o->error = IFILEMGR_GetLastError(o->app->fileMgr);
 }
 
 /* The values go out little-endian, the ARM's memory order. */

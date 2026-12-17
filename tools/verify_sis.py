@@ -1,4 +1,4 @@
-"""Validate the single-controller OE SISX and its ten installer payloads.
+"""Validate a full OE DS SISX or a one-file Symbian partial upgrade.
 Run with OpenSSL on PATH (or set OPENSSL) for independent DSA verification.
 """
 import binascii
@@ -51,13 +51,7 @@ def decompress(blob):
     return raw
 
 
-def verify_game_data(payloads):
-    """Check all game assets in the signed container, not just filenames."""
-    game = "!:\\data\\oeds\\"
-    bar = payloads[game + "orcsandelves.bar"]
-    mod = payloads[game + "orcsandelves.mod"]
-    if (zlib.crc32(bar), zlib.crc32(mod)) != (0x063544A5, 0xAC062B45):
-        raise ValueError("This port uses OE BREW build 1049")
+def verify_executable(payloads):
     exe = payloads["!:\\sys\\bin\\oeds.exe"]
     if struct.unpack_from("<3I", exe) != (0x1000007A, 0x100039CE, 0xE0D5E003):
         raise ValueError("Unexpected OEDS application UID")
@@ -66,6 +60,15 @@ def verify_game_data(payloads):
     if exe[16:20] != b"EPOC" or not 0 < stack <= 0x14000:
         raise ValueError(f"Invalid S60 3rd FP1 executable or stack size ({stack} bytes, max 81920)")
     print(f"OEDS E32 stack validated: {stack} bytes.")
+
+
+def verify_game_data(payloads):
+    """Check all game assets in the signed container, not just filenames."""
+    game = "!:\\data\\oeds\\"
+    bar = payloads[game + "orcsandelves.bar"]
+    mod = payloads[game + "orcsandelves.mod"]
+    if (zlib.crc32(bar), zlib.crc32(mod)) != (0x063544A5, 0xAC062B45):
+        raise ValueError("This port uses OE BREW build 1049")
     rom = payloads[game+"rom.nds"]
     if len(rom)!=16777216 or hashlib.sha256(rom).hexdigest()!="0e495c91cc3689d583c73a0fdf6c11cc395bb4d367acee261680e20504c98f01":
         raise ValueError("Unexpected DS cartridge")
@@ -138,10 +141,18 @@ def verify(package):
                             "-signature", "signature.der", "payload"], cwd=temp, check=True)
     else:
         print("OpenSSL unavailable. Skipped independent signature check.")
-    paths = re.findall(r'^"(.+?)"-"(.+?)"', (SIS / "oeds.pkg").read_text(), re.M)
+    info = child(control, 14)
+    if info[-2] not in (0, 2) or child(info[:-2], 9) != struct.pack("<I", uid3):
+        raise ValueError("Unexpected installation type or controller UID")
+    patch = info[-2] == 2
+    version = struct.unpack("<iii", child(info[:-2], 4))
+    if patch and (version != (1, 0, 2) or child(info[:-2], 1).decode("utf-16le") != "Orcs & Elves DS"):
+        raise ValueError("Wrong upgrade version or vendor")
+    manifest = SIS / ("oeds_patch.pkg" if patch else "oeds.pkg")
+    paths = re.findall(r'^"(.+?)"-"(.+?)"', manifest.read_text(), re.M)
     units = list(fields(child(parts[30][1], 2), array=True))
     files = list(fields(child(units[0][1][1], 2), array=True))
-    if len(units) != 1 or len(files) != len(paths) or len(files) != 10:
+    if len(units) != 1 or len(files) != len(paths) or len(files) != (1 if patch else 10):
         raise ValueError("Unexpected installation manifest")
     payloads = {}
     for (_, (_, data, _)), (source, target) in zip(files, paths):
@@ -151,8 +162,14 @@ def verify(package):
                 or target.encode("utf-16le") not in signed):
             raise ValueError(f"Payload mismatch: {source}")
         payloads[target] = payload
-    verify_game_data(payloads)
-    print("SIS UIDs, both CRCs and all ten payloads match the project and signed controller.")
+    verify_executable(payloads)
+    if patch:
+        if set(payloads) != {r"!:\sys\bin\oeds.exe"}:
+            raise ValueError("A partial upgrade may only replace the executable")
+        print("Verified TYPE=PU, OEDS 1.0.2. Only sys/bin/oeds.exe will be replaced.")
+    else:
+        verify_game_data(payloads)
+    print(f"SIS UIDs, both CRCs and {len(files)} payload(s) match the project and signed controller.")
 
 
 if __name__ == "__main__":

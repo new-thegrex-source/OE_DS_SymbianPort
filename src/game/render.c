@@ -17,6 +17,7 @@
 
 #include "render_local.h"
 #include "ds_scene.h"
+#include "ds_gpu.h"
 
 /* Port helper (see game.h): 1-based sprite access; "sprite 0" reads as zero like the original's memory. */
 Sprite *Render_spriteAt(Render *render, int idx1)
@@ -160,7 +161,11 @@ int Render_isBoxOccluded(Render *render, short *bbox)
 	if (Render_clipSegmentNear(render, &seg->x1)) {
 		Render_projectY(render, &seg->x1);
 		Render_projectY(render, &seg->x2);
-		for (x = (seg->x1 + 0xffff) >> 16; x < (seg->x2 + 0xffff) >> 16; x++)
+		int end = (seg->x2 + 0xffff) >> 16;
+		if (end > render->viewW) end = render->viewW;
+		x = (seg->x1 + 0xffff) >> 16;
+		if (x < 0) x = 0;
+		for (; x < end; x++)
 			if (render->columnZ[x] == DEPTH_EMPTY)
 				return 0;
 	}
@@ -251,8 +256,6 @@ int Render_rasterizeWall(Render *render, void *segp)
 
 	/* per-column steps of the scale (1/z) and the texture coordinate */
 	dAdX = rdiv64(rlsl64(seg->y2 - seg->y1, 16), dx);
-	dUdX = rdiv64(rlsl64(seg->z2 - seg->z1, 16), dx);
-
 	x = (seg->x1 + 0xffff) >> 16;
 	xEnd = (seg->x2 + 0xffff) >> 16;
 	if (render->clipX0 > x)
@@ -260,8 +263,21 @@ int Render_rasterizeWall(Render *render, void *segp)
 	if (render->clipX1 < xEnd)
 		xEnd = render->clipX1;
 	frac = rshl(x, 16) - seg->x1;
-	u = (int32_t)(rmul64(frac, dUdX) >> 16) + seg->z1;
 	a = (int32_t)(rmul64(frac, dAdX) >> 16) + seg->y1;
+	/* Keep automap visibility and the wall probes, skip the BREW texture
+	 * divisions and span setup when the cartridge renderer draws the view. */
+	if (DsScene_active()) {
+		for (; x < xEnd; x++, a += dAdX) {
+			if (a <= 0) continue;
+			int depth = (0x40000000 / a) << 2;
+			if (render->columnZ[x] < depth) continue;
+			if (!(seg->flags & LINE_NO_DEPTH)) render->columnZ[x] = depth;
+			result = 0;
+		}
+		return result;
+	}
+	dUdX = rdiv64(rlsl64(seg->z2 - seg->z1, 16), dx);
+	u = (int32_t)(rmul64(frac, dUdX) >> 16) + seg->z1;
 
 	texOfs = render->wallMap[seg->texture].ofs;
 	span = Render_setPalette(render, render->wallMap[seg->texture].palette, render->blendMode);
@@ -751,7 +767,11 @@ void Render_occludeColumns(Render *render, void *segp)
 
 	if (x2 - seg[0] <= 0)
 		return;
-	for (x = (seg[0] + 0xffff) >> 16; x < (x2 + 0xffff) >> 16; x++)
+	x = (seg[0] + 0xffff) >> 16;
+	if (x < 0) x = 0;
+	x2 = (x2 + 0xffff) >> 16;
+	if (x2 > render->viewW) x2 = render->viewW;
+	for (; x < x2; x++)
 		render->columnZ[x] = DEPTH_SOLID;
 }
 
@@ -868,6 +888,8 @@ void Render_render(Render *render, int viewX, int viewY, int viewZ, int angle)
 	}
 
 	Render_clearColumnZ(render);
+	DsGpu_viewport(render->viewportX + canvas->shakeX, render->viewportY + canvas->shakeY,
+	               Brew_screen()->width, Brew_screen()->height, render->mapId);
 	if (!DsScene_begin(render)) Render_drawFloorCeiling(render);
 	render->profFlats = (int32_t)GETUPTIMEMS();
 

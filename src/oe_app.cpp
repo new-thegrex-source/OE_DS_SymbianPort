@@ -11,6 +11,7 @@
 #include <eikbtgpc.h>
 #include <e32std.h>
 #include <f32file.h>
+#include "ds_gpu.h"
 #include <stdio.h>
 #include <sys/reent.h>
 extern "C" {
@@ -92,7 +93,7 @@ static void StartBootLog()
 		return;
 	}
 	bootOpen = ETrue;
-	BootStep(_L8("OEDS 1.0.1 E32Main\r\n"));
+	BootStep(_L8("OEDS 1.0.2 E32Main\r\n"));
 }
 
 COeDocument::COeDocument(CEikApplication& aApp) : CAknDocument(aApp) {}
@@ -180,8 +181,10 @@ void COeAppUi::ConstructL()
 	BootStep(_L8("Data directory\r\n"));
 	DataDirectoryL(dir);
 	Plat_setDataDir(dir);
-	if (freopen(Plat_dataPath("oeds.log"), "a", stderr))
+	if (freopen(Plat_dataPath("oeds.log"), "a", stderr)) {
 		setvbuf(stderr, NULL, _IONBF, 0);
+		fprintf(stderr, "\nOEDS 1.0.2 start %dx%d\n", screen.iWidth, screen.iHeight);
+	}
 
 	BootStep(_L8("Reading ROM, BAR, MOD and language\r\n"));
 	if (Brew_init(dir, screen.iWidth, screen.iHeight) != 0) {
@@ -300,7 +303,7 @@ void COeAppUi::Tick()
 		Exit();
 		return;
 	}
-	iContainer->DrawNow();
+	if (!DsGpu_direct()) iContainer->DrawNow();
 	if (bootOpen) {
 		BootStep(_L8("First frame OK\r\n"));
 		EndBootLog();
@@ -388,6 +391,8 @@ void COeContainer::ResizeL(const TRect& aRect)
 	delete iBitmap;
 	iBitmap = next;
 	SetRect(aRect);
+	TDisplayMode mode = Window().DisplayMode();
+	DsGpu_setWindow(&Window(), mode == EColor64K ? 16 : mode == EColor16M ? 24 : 32);
 }
 
 COeContainer::~COeContainer()
@@ -398,7 +403,7 @@ COeContainer::~COeContainer()
 
 void COeContainer::Draw(const TRect& /*aRect*/) const
 {
-	if (!iBitmap)
+	if (!iBitmap || DsGpu_direct())
 		return;
 	CWindowGc& gc = SystemGc();
 	gc.BitBlt(Rect().iTl, iBitmap);

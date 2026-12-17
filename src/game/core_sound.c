@@ -273,6 +273,7 @@ void Sound_freeChannel(Sound *snd, int ch)
 	c->media = NULL;
 	c->size = 0;
 	c->loop = 0;
+	c->playing = 0;
 	c->resId = 0;
 }
 
@@ -281,6 +282,14 @@ void Sound_freeAllChannels(Sound *snd)
 {
 	for (int ch = 0; ch < NUM_CHANNELS; ch++)
 		Sound_freeChannel(snd, ch);
+#if defined(__SYMBIAN32__) || defined(OE_WAV_AUDIO)
+	/* A map switch stops all channels before loading the new BSP. MMF
+	 * owns copies in its output buffers. Once Audio_stop has detached
+	 * every mixer channel, release the PCM (including menu music) now. */
+	snd->pendingId = 0;
+	snd->pendingFlags = 0;
+	SoundMedia_freeCache();
+#endif
 }
 
 /* 0x00026cd8 */
@@ -400,6 +409,7 @@ static int is_music(int resId)
 void Sound_play(Sound *snd, int resId, int flags, int priority, int volume)
 {
 	SoundChannel *c;
+	int sampleId = resId;
 	(void)priority;
 	if (snd->enabled == 0)
 		return;
@@ -433,13 +443,16 @@ void Sound_play(Sound *snd, int resId, int flags, int priority, int volume)
             const unsigned char *h=headers[k];
             int variants=1+(h[3]>>6);
             int sel=core_le16(h+6+2*(choice[k]++ % variants));
-            if((unsigned)sel<292)resId=10000+sel;
+            if((unsigned)sel<292)sampleId=10000+sel;
             volume=((volume<0?snd->volume:volume)*h[4]+64)/128;
         }
     }
-    Sound_loadSound(snd, snd->curChannel, (short)resId);
+	Sound_loadSound(snd, snd->curChannel, (short)sampleId);
 	Sound_createMedia(snd, snd->curChannel);
 	c = &snd->channels[snd->curChannel];
+	/* Emitters use the logical DS id to recognise and stop their
+	 * channel even when the cartridge selects a different WAV. */
+	c->resId = (int16_t)resId;
 	c->loop = (uint8_t)(flags & 1);
 	c->playing = (uint8_t)is_music(resId);
 	if (c->media == NULL)

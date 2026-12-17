@@ -2,6 +2,7 @@
 #include "brew_shim.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <time.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include "nds.h"
 #include "ds_gallery.h"
 #include "ds_scene.h"
+#include "ds_gpu.h"
 #ifdef __SYMBIAN32__
 #include "s60_format.h"
 #endif
@@ -198,7 +200,7 @@ void IDISPLAY_Update(void)
 
 void Brew_flushDisplay(void)
 {
-	if (displayDirty && screen)
+	if (displayDirty && screen && !DsGpu_present(screen->px, screen->pitch, screen->height))
 		Plat_present(screen->px, screen->pitch);
 	displayDirty = 0;
 }
@@ -386,6 +388,8 @@ void IGRAPHICS_Update(IGraphics *g) { (void)g; IDISPLAY_Update(); }
 
 /* ---------------------------------------------------------------- files */
 
+/* S60 uses the native file server for seekable game files (file_s60.cpp). */
+#ifndef __SYMBIAN32__
 struct IFile {
 	FILE *f;
 	int writable; /* opened with _OFM_CREATE, _OFM_READWRITE or _OFM_APPEND */
@@ -484,34 +488,43 @@ int32_t IFILE_Size(IFile *f)
 
 int IFILE_Seek(IFile *f, int seekType, int32_t pos)
 {
-	if (!f)
-		return EFAILED;
-	/* BREW: seeking 0 from the current position is how the game asks for the position (File_tell 0x2958). */
-	if (seekType == _SEEK_CURRENT && pos == 0)
-		return (int)ftell(f->f);
 	int whence = seekType == _SEEK_END ? SEEK_END : seekType == _SEEK_CURRENT ? SEEK_CUR : SEEK_SET;
-	if (fseek(f->f, pos, whence) != 0)
-		return EFAILED;
-	/* BREW extends a file opened for writing when it seeks past the end (stdio only does that on the next
-	 * write). Game_openSaveData 0x1cbe8 relies on it: a new "SaveData" is grown to SaveFile_totalSize by one
-	 * seek, so records never written read back as zeros instead of hitting the end of the file. */
-	if (f->writable) {
-		long want = ftell(f->f), end;
-		if (want > 0 && fseek(f->f, 0, SEEK_END) == 0 && (end = ftell(f->f)) >= 0) {
-			static const char zeros[256];
-			while (end < want) {
-				size_t n = want - end < (long)sizeof(zeros) ? (size_t)(want - end) : sizeof(zeros);
-				if (fwrite(zeros, 1, n, f->f) != n) {
-					fileMgr.lastError = EFSFULL;
-					return EFAILED;
-				}
-				end += (long)n;
-			}
-			if (fflush(f->f) != 0 || fseek(f->f, want, SEEK_SET) != 0)
-				return EFAILED;
+	long cur, end;
+	int64_t want;
+	if (!f) goto fail;
+	if (whence == SEEK_CUR && !pos) {
+		cur = ftell(f->f);
+		if (cur < 0) {
+			fileMgr.lastError = EFAILED;
+			return -1;
 		}
+		return (int)cur;
 	}
+	if (!f->writable) {
+		if (fseek(f->f, pos, whence)) goto fail;
+		return SUCCESS;
+	}
+	/* BREW grows writable files on seek. Grow first, then position the
+	 * stream within the allocated file, as on the native file server. */
+	cur = ftell(f->f);
+	if (cur < 0 || fseek(f->f, 0, SEEK_END) || (end = ftell(f->f)) < 0) goto fail;
+	want = (int64_t)pos + (whence == SEEK_CUR ? cur : whence == SEEK_END ? end : 0);
+	if (want < 0 || want > INT_MAX) goto fail;
+	if (want > end) {
+		static const char zeros[4096] = {0};
+		while (end < want) {
+			size_t n = want - end < (long)sizeof zeros ? (size_t)(want - end) : sizeof zeros;
+			if (fwrite(zeros, 1, n, f->f) != n) goto fail;
+			end += (long)n;
+		}
+		if (fflush(f->f)) goto fail;
+	}
+	if (fseek(f->f, (long)want, SEEK_SET)) goto fail;
 	return SUCCESS;
+fail:
+	fileMgr.lastError = errno == ENOSPC ? EFSFULL : EFAILED;
+	fprintf(stderr, "File seek failed: whence=%d offset=%d errno=%d\n", whence, (int)pos, errno);
+	return EFAILED;
 }
 
 void IFILE_Release(IFile *f)
@@ -521,6 +534,7 @@ void IFILE_Release(IFile *f)
 	fclose(f->f);
 	free(f);
 }
+#endif
 
 /* ---------------------------------------------------------------- resources */
 

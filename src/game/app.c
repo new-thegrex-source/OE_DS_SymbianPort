@@ -451,9 +451,11 @@ void Applet_shutdown(Applet *app)
 int App_handleEvent(Applet *app, int evt, int wParam, int dwParam)
 {
 	(void)dwParam;
-	/* The error message box was closed (EVT_DIALOG_END). The port shows the
-	 * error in the window title instead of a dialog, so a key press closes it. */
+	/* A held OK key from the loading screen must not dismiss an error. */
 	if (app->errorShown != 0 && (evt == EVT_DIALOG_END || evt == EVT_KEY)) {
+#ifdef __SYMBIAN32__
+		if (evt == EVT_KEY && wParam != AVK_SOFT2 && wParam != AVK_END) return 1;
+#endif
 		Applet_shutdown(app);
 		return 0;
 	}
@@ -505,6 +507,9 @@ void App_tick(Applet *app)
 {
 	char title[14], msg[0x100], line[0x140];
 
+#ifdef __SYMBIAN32__
+	if (app->errorShown) return;
+#endif
 	if (!timerArmed)
 		return;
 	timerArmed = 0; /* one-shot, like ISHELL_SetTimer */
@@ -535,9 +540,32 @@ void App_tick(Applet *app)
 		title[i] = (char)ModData_u16(&g_mod, MOD_WSTR_APP_TITLE + 2u * (uint32_t)i);
 	title[sizeof(title) - 1] = '\0';
 	App_snprintf(msg, sizeof(msg), "%s (%d)", app->errorStr, app->errorCode);
-	memcpy(app->errorStr, msg, sizeof(app->errorStr));
+	snprintf(app->errorStr, sizeof(app->errorStr), "%s", msg);
 	Oe_warn("%s: %s", title, app->errorStr);
 	snprintf(line, sizeof(line), "%s - %s", title, app->errorStr);
 	Plat_setWindowTitle(line);
 	app->errorShown = 1;
+#ifdef __SYMBIAN32__
+	/* A fullscreen Avkon application has no visible SDL window title. */
+	{
+		Canvas *cv = app->canvas;
+		int cols = (cv->viewW - 16) / 7;
+		int y = 16;
+		if (cols < 1) cols = 1;
+		Gfx_resetClip(app);
+		IDISPLAY_ClearScreen(MAKE_RGB(0,0,0));
+		Gfx_setColor(app, 0xffffff);
+		for (int pos = 0; msg[pos] && y < cv->viewH - 38; y += 14) {
+			int n = (int)strlen(msg+pos);
+			if (n > cols) n = cols;
+			memcpy(line, msg+pos, n);
+			line[n] = 0;
+			Canvas_drawString(cv, line, 6, y, 0, 0);
+			pos += n;
+		}
+		Canvas_drawString(cv, "oeds.log", 6, cv->viewH - 32, 0, 0);
+		Canvas_drawSoftKeys(cv, NULL, "Exit");
+		IDISPLAY_Update();
+	}
+#endif
 }

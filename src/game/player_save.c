@@ -120,11 +120,7 @@ int Player_saveState(Player *player, void *os)
     OutStream_writeByte(os, player->dsParasiteTurns);
     OutStream_writeInt(os, app->statRingTurns[9]);
 
-	if (out->error != 0) {
-		App_setErrorCode(g_app, 1);
-		return 0;
-	}
-	return 1;
+	return out->error == 0;
 }
 
 /* 0x0001abdc  returns 1 if the file had no error */

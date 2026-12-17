@@ -19,7 +19,7 @@ USERINCLUDE ..\src\game
 
 // All sources live in this tree: group is next to src.
 SOURCEPATH ..\src
-SOURCE oe_app.cpp platform_s60.cpp audio_s60.cpp oe_zip.c oe_lang.c
+SOURCE oe_app.cpp platform_s60.cpp audio_s60.cpp file_s60.cpp oe_zip.c oe_lang.c
 SOURCE nds.c ds_gpu.c
 SOURCE bar.c moddata.c s60_format.c
 

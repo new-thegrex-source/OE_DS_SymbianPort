@@ -365,6 +365,7 @@ void DsAudio_tick(Applet *app)
 		}
 		e->channel = (int8_t)ch;
 		e->media = snd->channels[ch].media;
+		Audio_setVolume(ch, v);
 		active++;
 	}
 }

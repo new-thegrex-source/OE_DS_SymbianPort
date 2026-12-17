@@ -14,6 +14,7 @@
  */
 
 #include "render_local.h"
+#include "ds_scene.h"
 
 /* Tables in the executable's data area (read from the user's .mod). */
 #define MOD_BOB_TABLE       0x2fc2cu /* int8[4]: small position bob/jitter steps */
@@ -579,6 +580,9 @@ int Render_renderSprite(Render *render, int x, int y, int z, int tile, int frame
 	int mirror = (uflags & SPRITE_FLIP) != 0;
 	int idx, half, left, right;
 
+	/* The caller still advances monster AI and animation. Only the invisible
+	 * wall probes need a BREW rasterization result during a GPU frame. */
+	if (mode != 0xff && DsScene_active()) return 1;
 	if (tile == MEDIA_NONE) return 1; /* DS-only object drawn from the cartridge */
 	idx = tile + frame;
     /* A DS animation can be longer than its BREW visibility proxy.

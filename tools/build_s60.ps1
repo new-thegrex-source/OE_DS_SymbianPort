@@ -1,6 +1,7 @@
 # Build the native S60 application. Run on the SDK drive.
 param(
     [Parameter(Mandatory=$true)][string]$Sdk,
+    [switch]$PatchOnly,
     [Security.SecureString]$Passphrase,
     [Parameter(Mandatory=$true)][string]$Certificate,
     [Parameter(Mandatory=$true)][string]$Key
@@ -21,11 +22,18 @@ try {
     New-Item -ItemType Directory -Force build,Internal\oeds | Out-Null
     & python tools\build_ds_tables.py
     if ($LASTEXITCODE) {throw 'Failed to prepare DS tables.'}
-    Copy-Item gamedata\orcsandelves.bar,gamedata\orcsandelves.mod,gamedata\rom.nds Internal\oeds
-    foreach ($file in 'sound.zip','russian.zip') {
-        if (!(Test-Path -LiteralPath "Internal\oeds\$file")) {throw "Prepare $file first (see SYMBIAN.md)."}
+    if ($PatchOnly) {
+        $stem = 'OEDS-Patch-1.0.2'
+        $manifest = 'oeds_patch.pkg'
+    } else {
+        $stem = 'OEDS'
+        $manifest = 'oeds.pkg'
+        Copy-Item gamedata\orcsandelves.bar,gamedata\orcsandelves.mod,gamedata\rom.nds Internal\oeds
+        foreach ($file in 'sound.zip','russian.zip') {
+            if (!(Test-Path -LiteralPath "Internal\oeds\$file")) {throw "Prepare $file first (see SYMBIAN.md)."}
+        }
+        & "$PSScriptRoot\build_icon.ps1"
     }
-    & "$PSScriptRoot\build_icon.ps1"
     Set-Location "$root\group"
     & cmd.exe /d /c 'call bldmake bldfiles && call abld build gcce urel > ..\build\symbian.log 2>&1'
     # Some ABLD versions report success on a failed compile. Check the log too.
@@ -34,23 +42,26 @@ try {
         throw 'GCCE failed. See build\symbian.log.'
     }
     Set-Location "$root\sis"
-    Copy-Item "$epoc\release\gcce\urel\oeds.exe","$epoc\data\oeds.rsc","$epoc\data\oeds_reg.rsc",..\build\oeds.mif,..\build\oeds.mbm -Destination .
-    & makesis oeds.pkg oeds.sis
+    Copy-Item "$epoc\release\gcce\urel\oeds.exe" -Destination .
+    if (!$PatchOnly) {
+        Copy-Item "$epoc\data\oeds.rsc","$epoc\data\oeds_reg.rsc",..\build\oeds.mif,..\build\oeds.mbm -Destination .
+    }
+    & makesis $manifest "$stem.sis"
     if ($LASTEXITCODE -ne 0) {throw 'MakeSIS failed'}
     if (!$Passphrase) { $Passphrase = Read-Host -AsSecureString 'Signing key password' }
     $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Passphrase)
     try {
-        & signsis -s oeds.sis ..\build\OEDS.sisx $certificatePath $keyPath ([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr))
+        & signsis -s "$stem.sis" "..\build\$stem.sisx" $certificatePath $keyPath ([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr))
         if ($LASTEXITCODE -ne 0) {throw 'SignSIS failed'}
     } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
-    & signsis -o ..\build\OEDS.sisx
+    & signsis -o "..\build\$stem.sisx"
     if ($LASTEXITCODE -ne 0) {throw 'SignSIS cannot read the package'}
     Set-Location $root
-    & python tools\verify_sis.py build\OEDS.sisx
+    & python tools\verify_sis.py "build\$stem.sisx"
     if ($LASTEXITCODE -ne 0) {throw 'Package verification failed'}
-    Copy-Item build\OEDS.sisx Internal\OEDS.sisx
-    $digest = Get-FileHash Internal\OEDS.sisx -Algorithm SHA256
-    [IO.File]::WriteAllText((Join-Path $root 'Internal\OEDS.sha256'), $digest.Hash.ToLowerInvariant() + "  OEDS.sisx`n", [Text.Encoding]::ASCII)
+    Copy-Item "build\$stem.sisx" "Internal\$stem.sisx"
+    $digest = Get-FileHash "Internal\$stem.sisx" -Algorithm SHA256
+    [IO.File]::WriteAllText((Join-Path $root "Internal\$stem.sha256"), $digest.Hash.ToLowerInvariant() + "  $stem.sisx`n", [Text.Encoding]::ASCII)
     $digest
 } finally {
     Pop-Location

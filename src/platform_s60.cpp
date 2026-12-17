@@ -6,6 +6,7 @@
 #include <f32file.h>
 #include <hal.h>
 #include <hwrmvibra.h>
+#include "file_s60.h"
 
 /* Open C stdint.h on GCCE 3.4.3 names __int8_t before defining it when the
  * header is pulled in from C++. Supply the types and skip that header.
@@ -37,6 +38,7 @@ extern "C" {
 
 extern "C" {
 #include "platform.h"
+#include "game/brew_shim.h"
 }
 
 static CFbsBitmap* gPhone;
@@ -237,14 +239,32 @@ extern "C" int Plat_fileWrite(const char* name, const void* data, size_t len)
 
 extern "C" int Plat_fileRemove(const char* name)
 {
-	return unlink(Plat_dataPath(name)) == 0 ? 0 : -1;
+	return IFILEMGR_Remove(IFILEMGR_Get(), name) == SUCCESS ? 0 : -1;
+}
+
+/* Commit staged saves on the installation volume, after closing the file.
+ * The names are the engine's short ASCII slot names. Plat_dataPath uses a
+ * shared buffer, so copy the first path before obtaining the second one. */
+extern "C" int OeS60_MoveData(const char* from, const char* to)
+{
+	TFileName src, dst;
+	const char* p = Plat_dataPath(from);
+	if (strlen(p) > (size_t)src.MaxLength()) return 0;
+	src.Copy(TPtrC8((const TUint8*)p));
+	p = Plat_dataPath(to);
+	if (strlen(p) > (size_t)dst.MaxLength()) return 0;
+	dst.Copy(TPtrC8((const TUint8*)p));
+	RFs fs;
+	TInt err = fs.Connect();
+	if (!err) {
+		err = fs.Rename(src, dst);
+		fs.Close();
+	}
+	if (err) fprintf(stderr, "RFs::Rename %s -> %s failed: %d\n", from, to, err);
+	return err == KErrNone;
 }
 
 extern "C" int Plat_fileExists(const char* name)
 {
-	FILE* f = fopen(Plat_dataPath(name), "rb");
-	if (!f)
-		return 0;
-	fclose(f);
-	return 1;
+	return IFILEMGR_Test(IFILEMGR_Get(), name) == SUCCESS;
 }

@@ -10,6 +10,7 @@
 
 #include "render_local.h"
 #include "ds_scene.h"
+#include "ds_gpu.h"
 
 /* Keep Render.dib describing the screen bitmap. The original obtained it once
  * in Render_startup with IBITMAP_QueryInterface(AEECLSID_DIB) on the device
@@ -700,12 +701,14 @@ void Render_fadeView(Render *render, int level)
 	int base = pitch * render->viewportY + render->viewportX * 2;
 	uint32_t maxRB = (uint32_t)level >> 3;
 	uint32_t maxG = (uint32_t)level >> 2;
+	int masked = DsGpu_fade(level);
 	int x, y;
 
 	for (y = 0; y < render->viewH; y++)
 		for (x = 0; x < render->viewW; x++) {
 			uint8_t *p = px + y * pitch + base + x * 2;
 			uint32_t c = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+			if (masked && c == DS_SCENE_KEY) continue;
 			uint32_t red = c >> 11, green = (c & 0x7ff) >> 5, blue = c & 0x1f;
 
 			if (red > maxRB) red = maxRB;

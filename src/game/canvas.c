@@ -587,6 +587,11 @@ static void runSaving(Canvas *canvas)
 			               canvas->destAngle, canvas->prevX, canvas->prevY, type);
 		}
 		if (SaveSlots_lastWriteOK()) Hud_addMessage(canvas->app->hud, modStr(MOD_STR_GAME_SAVED), 0);
+		else if (type & SAVE_THEN_MAIN) {
+			canvas->saveType = 0;
+			Canvas_setState(canvas, CS_PLAYING);
+			return;
+		}
 	}
 
 	type = canvas->saveType;
@@ -961,6 +966,7 @@ int Canvas_loadMedia(Canvas *canvas)
 	uint8_t soundEnabled;
 	char *status = NULL;
 
+	Oe_log("Load map %d: closing previous map", (int)canvas->mapId);
 	canvas->state = CS_LOGOS;
 	Canvas_unloadMap(canvas);
 	canvas->menuSystem->background = NULL;
@@ -971,6 +977,7 @@ int Canvas_loadMedia(Canvas *canvas)
 	soundEnabled = snd->enabled;
 	snd->enabled = 0;
 
+	Oe_log("Load map %d: reading BSP", (int)canvas->mapId);
 	if (!Render_beginLoadMap(canvas->render, (int16_t)canvas->mapId))
 		return 0;
 	if (canvas->mapId < MAP_LAST_TRAVEL && canvas->player->maxMapReached < canvas->mapId)
@@ -991,6 +998,7 @@ int Canvas_loadMedia(Canvas *canvas)
 
 	if (!Render_beginLoadMapData(canvas->render))
 		return 0;
+	Oe_log("Load map %d: entities and world", (int)canvas->mapId);
 	Game_loadMapEntities(canvas->game);
 	canvas->hud->numMessages = 0;
 	canvas->hud->forcedMsg[0] = '\0';
@@ -1017,10 +1025,8 @@ int Canvas_loadMedia(Canvas *canvas)
 
 	game = canvas->game;
 	if (game->isLoaded == 0) {
-		/* autosave on entering a level */
-		if (!Game_hasSaveData(canvas->game))
-			Game_saveState(canvas->game, canvas->mapId, canvas->mapId, canvas->destX, canvas->destY,
-			               canvas->destAngle, canvas->destX, canvas->destY, SAVE_WORLD | SAVE_PLAYER);
+		Oe_log("Load map %d: autosave slot %d", (int)canvas->mapId, SaveSlots_active()+1);
+		/* A fresh campaign and its restart checkpoint share one transaction. */
 		Game_saveLevelSnapshot(canvas->game);
 	}
 	game = canvas->game;
@@ -1051,6 +1057,7 @@ int Canvas_loadMedia(Canvas *canvas)
 
 	canvas->game->paused = 0;
 	canvas->app->gameTime = (int32_t)GETUPTIMEMS();
+	Oe_log("Load map %d: ready, error=%d", (int)canvas->mapId, (int)canvas->app->errorCode);
 	return 1;
 }
 

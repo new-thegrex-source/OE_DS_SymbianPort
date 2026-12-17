@@ -1,0 +1,8 @@
+&EN
+#{"Orcs & Elves DS"},(0xE0D5E003),1,0,2,TYPE=PU
+%{"Orcs & Elves DS"}
+:"Orcs & Elves DS"
+
+[0x101F7961], 0, 0, 0, {"Series60ProductID"}
+
+"oeds.exe"-"!:\sys\bin\oeds.exe"

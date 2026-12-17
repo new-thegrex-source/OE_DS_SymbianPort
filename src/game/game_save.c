@@ -21,6 +21,7 @@
 #include "game.h"
 #include "ds_local.h"
 #include "save_slots.h"
+#include "oe_lang.h"
 
 /* Strings in the module's data area (never copied into the source). */
 #define MOD_STR_FILEIO_ERROR   0x30484u
@@ -78,6 +79,22 @@ static void setFileError(Game *game, int code)
 {
 	App_setErrorCode(g_app, code);
 	App_setErrorStr(game->app, (char *)ModData_str(&g_mod, MOD_STR_FILEIO_ERROR));
+}
+
+/* App_setErrorCode terminates the S60 application. A failed autosave
+ * leaves a playable map in memory and the previous save on disk. */
+static void reportWriteError(Game *game, const char *what, int code)
+{
+	char text[32] = "Save failed";
+	Oe_warn("%s write failed (slot %d, error %d)", what, SaveSlots_active() + 1, code ? code : EFAILED);
+	if (!game->app->hud) return;
+	if (oe_ru_active()) {
+		const wchar_t *ru = L"\u041e\u0448\u0438\u0431\u043a\u0430 \u0437\u0430\u043f\u0438\u0441\u0438";
+		int i = 0;
+		while (*ru) text[i++] = (char)oe_ru_glyph(*ru++);
+		text[i] = '\0';
+	}
+	Hud_addMessage(game->app->hud, text, 1);
 }
 
 /*
@@ -293,17 +310,15 @@ void Game_loadConfig(Game *game)
 	File_dtor(&file, 0);
 }
 
-/* 0x000232e8 */
-void Game_saveConfig(Game *game)
+static char configTemp[] = "Config.tmp";
+
+/* Finish writing and close the temporary file before renaming either file. */
+static int stageConfig(Game *game)
 {
 	OutputStream os;
 
-	/* The previous campaign survives an interrupted replacement intro. */
-	if (SaveSlots_fresh()) return;
 	OutputStream_ctor(&os, game->app);
-	if (!File_open(&os, SaveSlots_config(), _OFM_CREATE)) {
-		setFileError(game, os.error);
-	} else {
+	if (File_open(&os, configTemp, _OFM_CREATE)) {
 		Menu *menu = game->app->menu;
 
 		OutStream_writeInt(&os, CONFIG_VERSION);
@@ -320,10 +335,24 @@ void Game_saveConfig(Game *game)
 			OutStream_writeInt(&os, menu->indexes[i * 2]);
 			OutStream_writeInt(&os, menu->indexes[i * 2 + 1]);
 		}
-		if (!OutputStream_flush(&os) || os.error != 0)
-			setFileError(game, os.error ? os.error : EFAILED);
+		if (OutputStream_flush(&os) && IFILE_Size(os.file) != CONFIG_SIZE)
+			os.error = EFAILED;
 	}
 	OutputStream_dtor(&os, 0);
+	return os.error;
+}
+
+/* 0x000232e8 */
+void Game_saveConfig(Game *game)
+{
+	int error;
+	/* The previous campaign survives an interrupted replacement intro. */
+	if (SaveSlots_fresh()) return;
+	error = stageConfig(game);
+	if (!SaveSlots_commitConfig(error ? NULL : configTemp)) {
+		Plat_fileRemove(configTemp);
+		reportWriteError(game, "Config", error);
+	}
 }
 
 /* 0x0002017c */
@@ -460,15 +489,17 @@ static int writeWorld(Game *game, OutputStream *os, int record)
 	return !os->error && OutputStream_getPosition(os) - start <= SaveFile_maxMapRecordSize();
 }
 
-static int finishSave(Game *game, OutputStream *os, int ok)
+static void finishSave(Game *game, OutputStream *os, int ok, int withConfig)
 {
-	if (!OutputStream_flush(os) || os->error) ok = 0;
+	int configError = 0;
+	if (ok && (!OutputStream_flush(os) || IFILE_Size(os->file) != SaveFile_totalSize())) ok = 0;
 	OutputStream_dtor(os, 0);
-	if (!SaveSlots_commit(ok)) {
-		setFileError(game, os->error ? os->error : EFAILED);
-		return 0;
+	if (ok && withConfig) configError = stageConfig(game);
+	if (!SaveSlots_commit(ok && !configError, withConfig ? configTemp : NULL)) {
+		if (withConfig) Plat_fileRemove(configTemp);
+		if (configError) reportWriteError(game, "Config", configError);
+		else reportWriteError(game, withConfig ? "SaveData/Config" : "Checkpoint", os->error);
 	}
-	return 1;
 }
 
 /* 0x000238fc */
@@ -482,8 +513,7 @@ void Game_saveState(Game *game, int lastMap, int mapId, int x, int y, int angle,
 		ok = Game_savePlayerState(game, &os, (short)mapId, x, y, angle, x2, y2);
 	if (ok && (saveType & 2) && lastMap >= MAP_FIRST && lastMap <= MAP_LAST_SAVED)
 		ok = writeWorld(game, &os, lastMap - MAP_SLOT_BASE);
-	if (finishSave(game, &os, ok))
-		Game_saveConfig(game);
+	finishSave(game, &os, ok, 1);
 }
 
 /* 0x000234ec */
@@ -492,16 +522,27 @@ void Game_saveLevelSnapshot(Game *game)
 	OutputStream os;
 	int ok;
 	Canvas *cv = game->canvas;
-	if (SaveSlots_fresh() || !Game_hasSaveData(game)) return;
+	/* A first entry, including Change Map without a slot, must commit both
+	 * records together. Otherwise the restart copy needs another 230 KB and
+	 * can fail after the previous campaign has already been replaced. */
+	int initial = SaveSlots_fresh() ||
+	              (SaveSlots_active() == SAVE_SLOT_NONE && !Plat_fileExists(SaveSlots_name()));
+	if (!initial && !SaveSlots_lastWriteOK()) return;
 	OutputStream_ctor(&os, game->app);
-	ok = Game_openSaveData(game, &os);
+	ok = (initial || Game_hasSaveData(game)) && Game_openSaveData(game, &os);
+	if (ok && initial) {
+		ok = Game_savePlayerState(game, &os, (short)cv->mapId, cv->destX, cv->destY,
+		                          cv->destAngle, cv->destX, cv->destY);
+		if (ok && cv->mapId >= MAP_FIRST && cv->mapId <= MAP_LAST_SAVED)
+			ok = writeWorld(game, &os, cv->mapId - MAP_SLOT_BASE);
+	}
 	if (ok) {
 		OutputStream_seek(&os, _SEEK_START, SaveFile_recordOffset(1));
 		ok = !os.error && Game_savePlayerState(game, &os, (short)cv->mapId, cv->viewX, cv->viewY,
 		                                     cv->viewAngle, cv->viewX, cv->viewY);
 		if (ok) ok = writeWorld(game, &os, 3);
 	}
-	finishSave(game, &os, ok);
+	finishSave(game, &os, ok, initial);
 }
 
 /* 0x00006ae8 */
@@ -862,9 +903,6 @@ void Game_saveWorldState(Game *game, void *stream, int brief)
 		OutStream_writeByte(os, render->dsEmitterFlags[i]);
 	for (size_t i = 0; i < sizeof render->dsMonsterClip; i++)
 		OutStream_writeByte(os, render->dsMonsterClip[i]);
-
-	if (os->error != 0)
-		setFileError(game, os->error);
 }
 
 /* 0x0001b894 */
@@ -875,10 +913,15 @@ void Game_loadWorldState(Game *game, void *stream)
 	int key = rdInt(file);
 	int n;
 
+	if (file->error) {
+		Oe_warn("World record unavailable for map %d", (int)game->canvas->mapId);
+		return;
+	}
+	/* A zero-filled record is a first visit. Keep the requested portal spawn. */
+	if (!key) return;
 	if (render->mapSaveKey != key) {
 		/* A snapshot of another map version: ignore it and use the map's spawn. */
-		if (key != 0)
-			game->spawnParam = 0;
+		game->spawnParam = 0;
 		return;
 	}
 
