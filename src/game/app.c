@@ -389,17 +389,16 @@ Applet *App_create(int screenW, int screenH)
 		return NULL;
 	}
 
-	r = App_initSubsystems(app) ? 0 : App_getErrorCode(app);
-	if (!r && app->errorCode == 0)
-		return app;
-	/* The phone refused to start the applet when App_initSubsystems failed;
-	 * an error set during a successful startup is reported by the first tick. */
-	if (r) {
-		Oe_warn("startup failed: %s (%d)", app->errorStr, r);
+	/* Some resource loaders return failure without setting an error code.
+	 * Never pass a partially initialized applet to the first tick. */
+	r = App_initSubsystems(app);
+	if (!r) {
+		Oe_warn("startup failed: %s (%d)", app->errorStr, App_getErrorCode(app));
 		App_destroy(app);
 		return NULL;
 	}
-	Oe_warn("startup: %s (%d)", app->errorStr, app->errorCode);
+	if (app->errorCode)
+		Oe_warn("startup: %s (%d)", app->errorStr, app->errorCode);
 	return app;
 }
 

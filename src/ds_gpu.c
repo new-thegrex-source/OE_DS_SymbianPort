@@ -7,6 +7,9 @@
 #include "ds_gpu.h"
 #ifdef __SYMBIAN32__
 #include <GLES/egl.h>
+/* Filter and wrap values are enumerants. Use the ES 1.0 entry point so
+ * the S60 loader does not need the later glTexParameteri export. */
+#define setTextureEnum glTexParameterx
 static EGLDisplay display=EGL_NO_DISPLAY;
 static EGLSurface surface=EGL_NO_SURFACE;
 static EGLContext context=EGL_NO_CONTEXT;
@@ -14,6 +17,7 @@ static EGLConfig config;
 #else
 #include <SDL.h>
 #include <SDL_opengl.h>
+#define setTextureEnum glTexParameteri
 #define glFrustumf glFrustum
 static SDL_Window *window;
 static SDL_GLContext context;
@@ -112,10 +116,10 @@ unsigned DsGpu_upload(const unsigned char *rgba,int w,int h,int repeat,int alpha
     }
     glGenTextures(1,&id);
     glBindTexture(GL_TEXTURE_2D,id);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,repeat?GL_REPEAT:GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,repeat?GL_REPEAT:GL_CLAMP_TO_EDGE);
+    setTextureEnum(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    setTextureEnum(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    setTextureEnum(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,repeat?GL_REPEAT:GL_CLAMP_TO_EDGE);
+    setTextureEnum(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,repeat?GL_REPEAT:GL_CLAMP_TO_EDGE);
 #ifdef __SYMBIAN32__
     GLenum fmt=alpha?GL_RGBA:GL_RGB;
     glTexImage2D(GL_TEXTURE_2D,0,fmt,w,h,0,fmt,alpha?GL_UNSIGNED_SHORT_4_4_4_4:GL_UNSIGNED_SHORT_5_6_5,pixels);

@@ -10,6 +10,7 @@
 #include <eikspane.h>
 #include <eikbtgpc.h>
 #include <e32std.h>
+#include <f32file.h>
 #include <stdio.h>
 #include <sys/reent.h>
 extern "C" {
@@ -60,6 +61,40 @@ static struct Applet* gApp = 0;
 static int gHeldKey = 0;
 static TUint32 gNextRepeat = 0;
 
+/* Use the native file server before Avkon and ESTLIB are initialized. Keep
+ * the last startup only. A logging failure must never block game startup. */
+static RFs bootFs;
+static RFile bootFile;
+static TBool bootOpen;
+
+static void BootStep(const TDesC8& aStep)
+{
+	if (!bootOpen) return;
+	bootFile.Write(aStep);
+	bootFile.Flush();
+}
+
+static void EndBootLog()
+{
+	if (!bootOpen) return;
+	bootOpen = EFalse;
+	bootFile.Close();
+	bootFs.Close();
+}
+
+static void StartBootLog()
+{
+	if (bootFs.Connect() != KErrNone) return;
+	TFileName path(_L("C:\\data\\oeds\\startup.log"));
+	path[0] = RProcess().FileName()[0];
+	if (bootFile.Replace(bootFs, path, EFileWrite | EFileShareReadersOnly) != KErrNone) {
+		bootFs.Close();
+		return;
+	}
+	bootOpen = ETrue;
+	BootStep(_L8("OEDS 1.0.1 E32Main\r\n"));
+}
+
 COeDocument::COeDocument(CEikApplication& aApp) : CAknDocument(aApp) {}
 
 COeDocument* COeDocument::NewL(CEikApplication& aApp)
@@ -91,7 +126,15 @@ EXPORT_C CApaApplication* NewApplication()
 
 GLDEF_C TInt E32Main()
 {
-	return EikStart::RunApplication(NewApplication);
+	StartBootLog();
+	TInt result = EikStart::RunApplication(NewApplication);
+	if (bootOpen) {
+		TBuf8<48> line;
+		line.Format(_L8("Exit before first frame, code %d\r\n"), result);
+		BootStep(line);
+		EndBootLog();
+	}
+	return result;
 }
 
 /* Follow the installer drive, including memory cards other than E:. */
@@ -126,30 +169,39 @@ void COeAppUi::HideFurniture()
 
 void COeAppUi::ConstructL()
 {
+	BootStep(_L8("Avkon\r\n"));
 	BaseConstructL(CAknAppUi::EAknEnableSkin | CAknAppUi::EAppOrientationAutomatic | ENoAppResourceFile);
+	BootStep(_L8("Window\r\n"));
 	HideFurniture();
 	iContainer = COeContainer::NewL(ApplicationRect());
 	AddToStackL(iContainer);
 	const TSize screen = iContainer->Size();
 	char dir[32];
+	BootStep(_L8("Data directory\r\n"));
 	DataDirectoryL(dir);
 	Plat_setDataDir(dir);
 	if (freopen(Plat_dataPath("oeds.log"), "a", stderr))
 		setvbuf(stderr, NULL, _IONBF, 0);
 
+	BootStep(_L8("Reading ROM, BAR, MOD and language\r\n"));
 	if (Brew_init(dir, screen.iWidth, screen.iHeight) != 0) {
+		BootStep(_L8("Game data error, see oeds.log\r\n"));
 		ShowFailL(_L("Cannot read Orcs & Elves DS game data."));
 		Exit();
 		return;
 	}
 	Plat_init(screen.iWidth, screen.iHeight, "Orcs & Elves DS");
+	BootStep(_L8("Audio\r\n"));
 	Audio_init();
+	BootStep(_L8("App_create\r\n"));
 	gApp = App_create(screen.iWidth, screen.iHeight);
 	if (!gApp) {
+		BootStep(_L8("App_create failed, see oeds.log\r\n"));
 		ShowFailL(_L("Orcs & Elves DS startup failed."));
 		Exit();
 		return;
 	}
+	BootStep(_L8("EVT_APP_START\r\n"));
 	App_handleEvent(gApp, EVT_APP_START, 0, 0);
 	iTicker = CPeriodic::NewL(CActive::EPriorityStandard);
 	iTicker->Start(15000, 15000, TCallBack(&COeAppUi::TickCb, this));
@@ -249,6 +301,10 @@ void COeAppUi::Tick()
 		return;
 	}
 	iContainer->DrawNow();
+	if (bootOpen) {
+		BootStep(_L8("First frame OK\r\n"));
+		EndBootLog();
+	}
 }
 
 /* Joystick, softkeys and keypad of an S60 3rd phone (N80), translated to the

@@ -61,6 +61,11 @@ def verify_game_data(payloads):
     exe = payloads["!:\\sys\\bin\\oeds.exe"]
     if struct.unpack_from("<3I", exe) != (0x1000007A, 0x100039CE, 0xE0D5E003):
         raise ValueError("Unexpected OEDS application UID")
+    # Check the shipped E32ImageHeader, even if ABLD reused an old binary.
+    stack, = struct.unpack_from("<i", exe, 0x40)
+    if exe[16:20] != b"EPOC" or not 0 < stack <= 0x14000:
+        raise ValueError(f"Invalid S60 3rd FP1 executable or stack size ({stack} bytes, max 81920)")
+    print(f"OEDS E32 stack validated: {stack} bytes.")
     rom = payloads[game+"rom.nds"]
     if len(rom)!=16777216 or hashlib.sha256(rom).hexdigest()!="0e495c91cc3689d583c73a0fdf6c11cc395bb4d367acee261680e20504c98f01":
         raise ValueError("Unexpected DS cartridge")
